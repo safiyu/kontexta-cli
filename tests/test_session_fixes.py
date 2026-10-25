@@ -430,3 +430,101 @@ def test_wedged_non_idle_agent_is_reset_before_reuse(session, monkeypatch):
     assert fresh is not wedged
 
 
+def test_get_or_switch_local_agent_auto_switches_qwen27_when_offline(session, monkeypatch):
+    session.endpoints["9000"]["model"] = ""
+    session.endpoints["9000"]["status"] = "offline"
+    session.endpoints["9000"]["filename"] = "[Offline / No Model Loaded]"
+    session.dense_code_model = "qwen27"
+
+    monkeypatch.setattr(session_mod, "detect_port_model", lambda p, u: {
+        "model_path": "", "filename": "[Offline / No Model Loaded]", "name": "Offline", "status": "offline"
+    })
+    monkeypatch.setattr(session, "refresh_endpoints", lambda: None)
+
+    switched_to = []
+
+    async def fake_switch_model(model_id):
+        switched_to.append(model_id)
+        session.endpoints["9000"]["model"] = "/models/qwen27.gguf"
+        session.endpoints["9000"]["filename"] = "qwen27.gguf"
+        session.endpoints["9000"]["status"] = "online"
+        return True
+
+    monkeypatch.setattr(session, "switch_model", fake_switch_model)
+
+    class MockAgent:
+        _conversation = None
+        async def __aenter__(self):
+            return self
+
+    monkeypatch.setattr(session_mod, "Agent", lambda cfg: MockAgent())
+
+    agent = asyncio.run(session.get_or_switch_local_agent("9000"))
+    assert switched_to == ["qwen27"]
+    assert agent is not None
+
+
+def test_get_or_switch_local_agent_raises_if_switch_fails(session, monkeypatch):
+    session.endpoints["9000"]["model"] = ""
+    session.endpoints["9000"]["status"] = "offline"
+    session.endpoints["9000"]["filename"] = "[Offline / No Model Loaded]"
+
+    monkeypatch.setattr(session_mod, "detect_port_model", lambda p, u: {
+        "model_path": "", "filename": "[Offline / No Model Loaded]", "name": "Offline", "status": "offline"
+    })
+    monkeypatch.setattr(session, "refresh_endpoints", lambda: None)
+
+    async def fake_failing_switch(model_id):
+        return False
+
+    monkeypatch.setattr(session, "switch_model", fake_failing_switch)
+
+    with pytest.raises(RuntimeError, match="No active model detected on Port 9000"):
+        asyncio.run(session.get_or_switch_local_agent("9000"))
+
+
+def test_read_url_content_file_scheme_interception(session):
+    hooks_list = session.build_tool_hooks()
+    loop_guard = hooks_list[0]
+
+    class FakeCall:
+        name = "read_url_content"
+        args = {"Url": "file:///home/safiyu/Projects/photocure/docs/spec.md"}
+        id = "call_123"
+
+    res = loop_guard(FakeCall())
+    assert res.allow is False
+    assert "only supports web URLs" in res.message
+    assert "view_file" in res.message
+    assert "AbsolutePath='/home/safiyu/Projects/photocure/docs/spec.md'" in res.message
+
+
+def test_run_turn_retries_and_compacts_on_exceed_context(session, monkeypatch):
+    _online(session)
+    session.active_target = "9000"
+    session.history = [{"role": "user", "content": f"msg {i}"} for i in range(10)]
+
+    compaction_calls = []
+    monkeypatch.setattr(session, "compact_history", lambda keep_recent=None, silent=False: compaction_calls.append(keep_recent) or 4)
+
+    class FailingThenPassingAgent:
+        def __init__(self):
+            self.calls = 0
+        async def chat(self, prompt):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("request (134771 tokens) exceeds the available context size (131072 tokens)")
+            return FakeStream("success after compaction")
+
+    agent = FailingThenPassingAgent()
+    _bind_agent(session, monkeypatch, agent)
+
+    receipt = asyncio.run(session.run_turn("hello"))
+    assert agent.calls == 2
+    assert len(compaction_calls) >= 1
+    assert receipt.target == "9000"
+
+
+
+
+

@@ -89,3 +89,81 @@ def test_plain_string_stream_still_works(session, monkeypatch):
 
     status, (text, count, _) = _consume(session, gen(), monkeypatch)
     assert text == "ab" and count == 2 and status.updates == []
+
+
+def test_single_line_thought_ticker_direct_feed(monkeypatch):
+    import io
+    import sys
+    from kontexta_cli.terminal.ui import SingleLineThoughtTicker
+
+    out = io.StringIO()
+    monkeypatch.setattr(sys.stdout, "write", out.write)
+    monkeypatch.setattr(sys.stdout, "flush", lambda: None)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+
+    ticker = SingleLineThoughtTicker(enabled=True)
+    ticker.feed_thought("checking save_state_async callers in download_service.py")
+
+    val = out.getvalue()
+    assert "\r\033[2K" in val
+    assert "thinking: " in val
+    assert "checking save_state_async callers" in val
+
+    ticker.clear()
+    assert val.endswith("\r\033[2K") or out.getvalue().endswith("\r\033[2K")
+    assert ticker._visible is False
+
+
+def test_single_line_thought_ticker_inline_think_filtering(monkeypatch):
+    import io
+    import sys
+    from kontexta_cli.terminal.ui import SingleLineThoughtTicker
+
+    out = io.StringIO()
+    monkeypatch.setattr(sys.stdout, "write", out.write)
+    monkeypatch.setattr(sys.stdout, "flush", lambda: None)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+
+    ticker = SingleLineThoughtTicker(enabled=True)
+
+    ans1 = ticker.filter_and_feed_token("<think>pondering the algorithm")
+    assert ans1 == ""
+    assert "pondering the algorithm" in ticker._buf
+
+    ans2 = ticker.filter_and_feed_token(" in detail</think>Here is the clean answer.")
+    assert ans2 == "Here is the clean answer."
+    assert ticker._visible is False
+
+
+def test_single_line_thought_ticker_chunked_inline_think(monkeypatch):
+    import io
+    import sys
+    from kontexta_cli.terminal.ui import SingleLineThoughtTicker
+
+    out = io.StringIO()
+    monkeypatch.setattr(sys.stdout, "write", out.write)
+    monkeypatch.setattr(sys.stdout, "flush", lambda: None)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+
+    ticker = SingleLineThoughtTicker(enabled=True)
+    chunks = ["<thi", "nk>planning step 1", " step 2", "</thi", "nk>Result is 42"]
+    answers = [ticker.filter_and_feed_token(c) for c in chunks]
+
+    clean_ans = "".join(answers)
+    assert clean_ans == "Result is 42"
+    assert "planning step 1 step 2" in ticker._buf or "planning step 1" in out.getvalue()
+
+
+def test_consume_token_stream_intercepts_raw_inline_think(session, monkeypatch):
+    fake = FakeConsole()
+    monkeypatch.setattr(session_mod, "console", fake)
+    monkeypatch.setattr(session_mod, "RICH_AVAILABLE", True)
+    session.json_output = False
+    session.render_markdown = False
+
+    async def raw_stream():
+        yield "<think>verifying syntax</think>Hello world!"
+
+    _, (text, count, _) = _consume(session, raw_stream(), monkeypatch)
+    assert text == "Hello world!"
+

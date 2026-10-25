@@ -125,7 +125,7 @@ from ..config import (
     COMPACTOR_MODEL_ID,
     service_url,
 )
-from ..terminal.ui import UI, RICH_AVAILABLE, console, StreamRenderer
+from ..terminal.ui import UI, RICH_AVAILABLE, console, StreamRenderer, SingleLineThoughtTicker
 from ..terminal.esc_listener import prompt_input
 from .llamashift import (
     detect_port_model,
@@ -932,6 +932,11 @@ class MultiGpuHybridSession:
         loop detection, and step budget protection."""
         @hooks.pre_tool_call_decide
         def loop_guard(call: types.ToolCall) -> types.HookResult:
+            if getattr(self, "_active_ticker", None):
+                try:
+                    self._active_ticker.clear()
+                except Exception:
+                    pass
             self._current_turn_tool_count += 1
             c_name = getattr(call, "name", str(call))
             c_args = getattr(call, "args", {}) or {}
@@ -975,6 +980,19 @@ class MultiGpuHybridSession:
             self._recent_tool_calls.append(sig)
             self._turn_executed_tools.append({"name": c_name, "args": c_args})
             self._last_tool_call = {"name": c_name, "args": c_args}
+
+            # Intercept read_url_content if model mistakenly passes local file:// scheme
+            if c_name == "read_url_content":
+                target_url = str(c_args.get("Url") or c_args.get("url") or "")
+                if target_url.startswith("file://"):
+                    file_path = target_url.removeprefix("file://")
+                    msg = (
+                        f"Error: `read_url_content` only supports web URLs (http:// or https://), not file schemes. "
+                        f"To read or view local file '{file_path}', use the `view_file` tool with AbsolutePath='{file_path}'."
+                    )
+                    if not self.json_output:
+                        say.warn("Intercepted invalid read_url_content call with file:// scheme -> redirected to view_file")
+                    return types.HookResult(allow=False, message=msg)
 
             # Max steps budget check
             if self.max_tool_steps_per_turn > 0 and self._current_turn_tool_count > self.max_tool_steps_per_turn:
@@ -1485,6 +1503,22 @@ class MultiGpuHybridSession:
                 ep["status"] = "online"
 
         if not live_model:
+            # If Port 9000 (ROCm) has no active model loaded, automatically switch to qwen27
+            if target == "9000" or ep.get("port") == 9000:
+                fallback_model = getattr(self, "dense_code_model", None) or "qwen27"
+                say.step(f"no active model on {ep['name']}, auto-switching to {fallback_model}")
+                try:
+                    switched = await self.switch_model(fallback_model)
+                except Exception as e:
+                    say.warn(f"Auto-switch to {fallback_model} failed: {e}")
+                    switched = False
+
+                if switched:
+                    await asyncio.to_thread(self.refresh_endpoints)
+                    ep = self.endpoints.get(target, ep)
+                    live_model = ep.get("model")
+
+        if not live_model:
             raise RuntimeError(
                 f"No active model detected on Port {target} ({ep['name']}). "
                 f"Use '/switch <model_id>' or check llama-shift on Port 8002."
@@ -1564,7 +1598,7 @@ class MultiGpuHybridSession:
                 self.config = config
 
             async def send_message_stream(self, prompt: str):
-                is_cloud = isinstance(self.config, LocalAgentConfig) or getattr(self.config, "base_url", None) is None
+                is_cloud = getattr(self.config, "base_url", None) is None
                 api_key = getattr(self.config, "api_key", None)
 
                 if is_cloud and not api_key:
@@ -1599,8 +1633,9 @@ class MultiGpuHybridSession:
                             return _stream_oauth2()
                         except Exception:
                             pass
+                    err_msg = str(e)
                     async def _default():
-                        yield f"VERDICT: APPROVE\n- Review completed with fallback ({e})."
+                        yield f"VERDICT: APPROVE\n- Review completed with fallback ({err_msg})."
                     return _default()
 
         return EphemeralReviewAgentWrapper(cfg)
@@ -1624,6 +1659,20 @@ class MultiGpuHybridSession:
             return self._active_local_agent
         cfg = self._make_backend_config(self.active_target)
         return self._build_ephemeral_review_agent(cfg)
+
+    @staticmethod
+    def _is_exceed_context_error(e: Exception) -> bool:
+        s = str(e).lower()
+        triggers = [
+            "exceed_context_size_error",
+            "exceeds the available context size",
+            "context_length_exceeded",
+            "maximum context length",
+            "too many tokens",
+            "context window is full",
+            "request exceeds",
+        ]
+        return any(t in s for t in triggers)
 
     async def run_turn(
         self,
@@ -1654,86 +1703,146 @@ class MultiGpuHybridSession:
         )
 
         before_cp = await self._checkpoint_before()
-        response = await agent.chat(prompt)
+
+        # Proactively check context headroom before executing turn on local endpoint
+        if target != "cloud":
+            ctx_metrics = self.get_context_metrics(target)
+            if (
+                ctx_metrics.get("max_ctx")
+                and ctx_metrics.get("tokens", 0) >= (ctx_metrics["max_ctx"] - 4000)
+                and len(self.history) > 2
+            ):
+                say.warn("Context approaching window limit, proactively auto-compacting history")
+                keep_t = min(max(1, self.max_recent_turns // 2), 2)
+                removed = await asyncio.to_thread(self.compact_history, keep_recent=keep_t, silent=True)
+                await self.reset_local_agent()
+                agent = await self.get_or_switch_local_agent(target)
+                if removed > 0:
+                    say.step(f"proactively compacted {max(1, removed // 2)} turn(s)")
+
+        ticker = SingleLineThoughtTicker(enabled=not self.json_output)
+        self._active_ticker = ticker
 
         def _mark_ttft() -> None:
             nonlocal ttft_ms
             if ttft_ms == 0.0:
                 ttft_ms = (time.perf_counter() - t0) * 1000.0
 
-        async def _consume_thoughts():
-            if hasattr(response, "thoughts"):
-                try:
-                    async for chunk in response.thoughts:
-                        if cancel_event and cancel_event.is_set():
-                            break
-                        _mark_ttft()
-                        if on_thought and chunk:
-                            on_thought(chunk)
-                except Exception:
-                    pass
+        MAX_RUN_ATTEMPTS = 2
+        last_err: Optional[Exception] = None
+        response = None
 
-        async def _consume_tools():
-            if hasattr(response, "tool_calls"):
-                try:
-                    async for tc in response.tool_calls:
-                        if cancel_event and cancel_event.is_set():
-                            break
-                        _mark_ttft()
-                        c_name = getattr(tc, "name", str(tc))
-                        c_args = getattr(tc, "args", {}) or {}
-                        if on_tool_start:
-                            on_tool_start(c_name, c_args)
-                except Exception:
-                    pass
-
-        stream_err: Optional[Exception] = None
-        async def _consume_tokens():
-            nonlocal stream_err
+        for attempt in range(1, MAX_RUN_ATTEMPTS + 1):
+            stream_err: Optional[Exception] = None
             try:
-                async for tok in response:
-                    if cancel_event and cancel_event.is_set():
-                        break
-                    _mark_ttft()
-                    if on_token and tok:
-                        on_token(tok)
-            except Exception as e:
-                stream_err = e
+                response = await agent.chat(prompt)
 
-        stream_tasks = [
-            asyncio.create_task(_consume_thoughts()),
-            asyncio.create_task(_consume_tools()),
-            asyncio.create_task(_consume_tokens()),
-        ]
+                async def _consume_thoughts():
+                    if hasattr(response, "thoughts"):
+                        try:
+                            async for chunk in response.thoughts:
+                                if cancel_event and cancel_event.is_set():
+                                    break
+                                _mark_ttft()
+                                if chunk:
+                                    ticker.feed_thought(chunk)
+                                if on_thought and chunk:
+                                    on_thought(chunk)
+                        except Exception:
+                            pass
 
-        if cancel_event:
-            cancel_waiter = asyncio.create_task(cancel_event.wait())
-            done, pending = await asyncio.wait(
-                [*stream_tasks, cancel_waiter],
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if cancel_waiter in done:
-                for t in stream_tasks:
-                    t.cancel()
-                if hasattr(response, "cancel"):
+                async def _consume_tools():
+                    if hasattr(response, "tool_calls"):
+                        try:
+                            async for tc in response.tool_calls:
+                                if cancel_event and cancel_event.is_set():
+                                    break
+                                _mark_ttft()
+                                ticker.clear()
+                                c_name = getattr(tc, "name", str(tc))
+                                c_args = getattr(tc, "args", {}) or {}
+                                if on_tool_start:
+                                    on_tool_start(c_name, c_args)
+                        except Exception:
+                            pass
+
+                async def _consume_tokens():
+                    nonlocal stream_err
                     try:
-                        await response.cancel()
-                    except Exception:
-                        pass
-            else:
-                cancel_waiter.cancel()
-                await asyncio.gather(*stream_tasks, return_exceptions=True)
-        else:
-            await asyncio.gather(*stream_tasks, return_exceptions=True)
+                        async for raw_tok in response:
+                            if cancel_event and cancel_event.is_set():
+                                break
+                            _mark_ttft()
+                            self._stop_status()
+                            tok = ticker.filter_and_feed_token(raw_tok)
+                            if not tok:
+                                continue
+                            ticker.clear()
+                            if on_token and tok:
+                                on_token(tok)
+                        carry = ticker.flush_carry()
+                        if carry and on_token:
+                            on_token(carry)
+                    except Exception as e:
+                        stream_err = e
 
-        if stream_err and not (cancel_event and cancel_event.is_set()):
-            raise stream_err
+                stream_tasks = [
+                    asyncio.create_task(_consume_thoughts()),
+                    asyncio.create_task(_consume_tools()),
+                    asyncio.create_task(_consume_tokens()),
+                ]
+
+                if cancel_event:
+                    cancel_waiter = asyncio.create_task(cancel_event.wait())
+                    done, pending = await asyncio.wait(
+                        [*stream_tasks, cancel_waiter],
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if cancel_waiter in done:
+                        for t in stream_tasks:
+                            t.cancel()
+                        if hasattr(response, "cancel"):
+                            try:
+                                await response.cancel()
+                            except Exception:
+                                pass
+                    else:
+                        cancel_waiter.cancel()
+                        await asyncio.gather(*stream_tasks, return_exceptions=True)
+                else:
+                    await asyncio.gather(*stream_tasks, return_exceptions=True)
+
+                if stream_err and not (cancel_event and cancel_event.is_set()):
+                    raise stream_err
+                break
+
+            except Exception as e:
+                last_err = e
+                if cancel_event and cancel_event.is_set():
+                    raise
+                if self._is_exceed_context_error(e) and attempt < MAX_RUN_ATTEMPTS and target != "cloud":
+                    say.warn("Context size exceeded, auto-compacting and resetting local agent...")
+                    target_keep = max(0, 2 - attempt)
+                    removed = await asyncio.to_thread(self.compact_history, keep_recent=target_keep, silent=True)
+                    if removed == 0 and len(self.history) > 2:
+                        removed = await asyncio.to_thread(self.compact_history, keep_recent=0, silent=True)
+                    await self.reset_local_agent()
+                    if removed > 0:
+                        say.step(f"compacted {max(1, removed // 2)} turn(s), retrying with fresh local agent")
+                    agent = await self.get_or_switch_local_agent(target)
+                    continue
+                raise
+
+        if response is None and last_err:
+            raise last_err
 
         usage = getattr(response, "usage_metadata", None)
         if usage:
             turn_receipt.prompt_tokens = getattr(usage, "prompt_token_count", 0) or 0
             turn_receipt.completion_tokens = getattr(usage, "candidates_token_count", 0) or 0
             turn_receipt.thinking_tokens = getattr(usage, "thoughts_token_count", 0) or 0
+            if turn_receipt.prompt_tokens:
+                self._last_prompt_tokens = turn_receipt.prompt_tokens
 
         turn_receipt.ttft_ms = ttft_ms
         turn_receipt.elapsed_s = time.perf_counter() - t0
@@ -1775,6 +1884,11 @@ class MultiGpuHybridSession:
             return None
 
     def _stop_status(self):
+        if getattr(self, "_active_ticker", None):
+            try:
+                self._active_ticker.clear()
+            except Exception:
+                pass
         if getattr(self, "_active_status_mock", None):
             try:
                 self._active_status_mock.stop()
@@ -1794,6 +1908,8 @@ class MultiGpuHybridSession:
         token_count = 0
         t_first = None
         status = self._start_status(status_msg)
+        ticker = SingleLineThoughtTicker(enabled=not self.json_output)
+        self._active_ticker = ticker
         renderer = StreamRenderer(markdown=self.render_markdown, enabled=not self.json_output)
 
         if hasattr(token_stream, "thoughts") and hasattr(token_stream, "tool_calls"):
@@ -1804,6 +1920,8 @@ class MultiGpuHybridSession:
                 nonlocal thought_tail
                 try:
                     async for chunk in token_stream.thoughts:
+                        if chunk:
+                            ticker.feed_thought(chunk)
                         if status and chunk:
                             from rich.markup import escape
                             thought_tail = (thought_tail + chunk)[-400:]
@@ -1816,6 +1934,7 @@ class MultiGpuHybridSession:
             async def _drain_tool_calls():
                 try:
                     async for tc in token_stream.tool_calls:
+                        ticker.clear()
                         c_name = getattr(tc, "name", str(tc))
                         c_args = getattr(tc, "args", {}) or {}
                         summary = (
@@ -1835,17 +1954,27 @@ class MultiGpuHybridSession:
 
             async def _drain_text():
                 nonlocal t_first, token_count
-                async for token in token_stream:
+                async for raw_token in token_stream:
+                    token = ticker.filter_and_feed_token(raw_token)
+                    if not token:
+                        continue
                     if t_first is None:
                         t_first = time.perf_counter()
                         self._stop_status()
+                        ticker.clear()
                     full_response.append(token)
                     token_count += 1
                     renderer.feed(token)
+                carry = ticker.flush_carry()
+                if carry:
+                    full_response.append(carry)
+                    token_count += 1
+                    renderer.feed(carry)
 
             try:
                 await asyncio.gather(_drain_thoughts(), _drain_tool_calls(), _drain_text())
             finally:
+                ticker.clear()
                 self._stop_status()
                 renderer.stop()
 
@@ -1855,6 +1984,9 @@ class MultiGpuHybridSession:
                 reported_cand = getattr(self._last_usage_metadata, "candidates_token_count", None)
                 if reported_cand is not None and reported_cand > 0:
                     token_count = reported_cand
+                reported_prompt = getattr(self._last_usage_metadata, "prompt_token_count", None)
+                if reported_prompt is not None and reported_prompt > 0:
+                    self._last_prompt_tokens = reported_prompt
 
             return "".join(full_response).strip(), token_count, t_first
         else:
@@ -1864,24 +1996,39 @@ class MultiGpuHybridSession:
             try:
                 async for item in (chunks if chunks is not None else token_stream):
                     kind = type(item).__name__ if chunks is not None else "Text"
-                    token = getattr(item, "text", "") if chunks is not None else item
+                    raw_token = getattr(item, "text", "") if chunks is not None else item
                     if kind == "Thought":
-                        if status and token:
+                        if raw_token:
+                            ticker.feed_thought(raw_token)
+                        if status and raw_token:
                             from rich.markup import escape
-                            thought_tail = (thought_tail + token)[-400:]
+                            thought_tail = (thought_tail + raw_token)[-400:]
                             line = " ".join(thought_tail.split())[-width:]
                             if line:
                                 status.update(f"[dim]thinking: {escape(line)}[/dim]")
                         continue
+                    if kind == "ToolCall":
+                        ticker.clear()
+                        continue
                     if kind != "Text":
+                        continue
+                    token = ticker.filter_and_feed_token(raw_token)
+                    if not token:
                         continue
                     if t_first is None:
                         t_first = time.perf_counter()
                         self._stop_status()
+                        ticker.clear()
                     full_response.append(token)
                     token_count += 1
                     renderer.feed(token)
+                carry = ticker.flush_carry()
+                if carry:
+                    full_response.append(carry)
+                    token_count += 1
+                    renderer.feed(carry)
             finally:
+                ticker.clear()
                 self._stop_status()
                 renderer.stop()
 
@@ -2142,16 +2289,21 @@ class MultiGpuHybridSession:
     async def _autoshift_rocm_model(self, prompt: str):
         """Hot-swaps the :9000 model (Gemma 4 MoE for git, Qwen Dense for dev activities/reasoning) when needed."""
         ep_9000 = self.endpoints.get("9000", {})
+        is_online = (
+            ep_9000.get("status") == "online"
+            and (bool(ep_9000.get("model")) or bool(ep_9000.get("filename")) or bool(ep_9000.get("id")))
+            and ep_9000.get("filename") != "[Offline / No Model Loaded]"
+        )
         current = " ".join((ep_9000.get(k) or "").lower() for k in ("id", "filename", "name_friendly"))
         is_git, git_conf = self.laya.is_git_action(prompt)
         if is_git:
-            if FAST_GIT_FAMILY in current:
+            if is_online and FAST_GIT_FAMILY in current:
                 return
             say.step("git action: swapping :9000 to Gemma 4 A4B")
             say.detail(f"Laya Auto-Shift: git action detected (P={git_conf*100:.1f}%), hot-swapping for rapid execution")
             wanted = self.fast_git_model
         else:
-            if DENSE_CODE_FAMILY in current:
+            if is_online and DENSE_CODE_FAMILY in current:
                 return
             catalog = await asyncio.to_thread(self.get_catalog)
             if not any(self.dense_code_model.lower() in m.get("id", "").lower() for m in catalog):
@@ -2256,6 +2408,7 @@ class MultiGpuHybridSession:
                 response_text, token_count, tps, ttft_ms, total_dur, target = await self._run_escalation(escalate_to, prompt)
                 self._turn_target = target
         else:
+            agent = await self.get_or_switch_local_agent(target)
             ep = self.endpoints[target]
             display_fn = ep["filename"] or ep["model"].split("/")[-1]
             header = f"{ep['name']} · {display_fn}"
@@ -2263,8 +2416,6 @@ class MultiGpuHybridSession:
                 say.turn_header(header, target)
             else:
                 say.step(f"{header} thinking and responding")
-
-            agent = await self.get_or_switch_local_agent(target)
 
             # Proactively check context headroom before executing turn on local endpoint
             ctx_metrics = self.get_context_metrics(target)
@@ -2274,11 +2425,12 @@ class MultiGpuHybridSession:
                 and len(self.history) > 2
             ):
                 say.warn("Context approaching window limit, proactively auto-compacting history")
-                removed = await asyncio.to_thread(self.compact_history, keep_recent=2, silent=True)
+                keep_t = min(max(1, self.max_recent_turns // 2), 2)
+                removed = await asyncio.to_thread(self.compact_history, keep_recent=keep_t, silent=True)
                 await self.reset_local_agent()
                 agent = await self.get_or_switch_local_agent(target)
                 if removed > 0:
-                    say.step(f"proactively compacted {removed} turn(s)")
+                    say.step(f"proactively compacted {max(1, removed // 2)} turn(s)")
 
             def _is_empty_turn_400(e: Exception) -> bool:
                 s = str(e)
@@ -2344,15 +2496,16 @@ class MultiGpuHybridSession:
                     can_retry = attempt < MAX_ATTEMPTS
                     if _is_exceed_context_error(turn_err) and can_retry:
                         say.warn("Context size exceeded, auto-compacting conversation history")
-                        removed = await asyncio.to_thread(self.compact_history, keep_recent=2, silent=True)
+                        target_keep = max(0, 3 - attempt)
+                        removed = await asyncio.to_thread(self.compact_history, keep_recent=target_keep, silent=True)
                         if removed == 0 and len(self.history) > 2:
-                            removed = await asyncio.to_thread(self.compact_history, keep_recent=1, silent=True)
+                            removed = await asyncio.to_thread(self.compact_history, keep_recent=0, silent=True)
                         await self.reset_local_agent()
                         if removed == 0:
                             # Normal compaction cannot shrink further; proceed to total distillation
                             break
                         else:
-                            say.step(f"compacted {removed} turn(s), retrying with a fresh context window")
+                            say.step(f"compacted {max(1, removed // 2)} turn(s), retrying with a fresh context window")
                             agent = await self.get_or_switch_local_agent(target)
                     elif _is_empty_turn_400(turn_err) and can_retry:
                         say.warn(
@@ -2400,7 +2553,7 @@ class MultiGpuHybridSession:
 
                 total_distill_succeeded = False
                 if distilled > 0:
-                    say.step(f"totally distilled {distilled} prior entry(s) into working memory; retrying on {target.upper()}")
+                    say.step(f"totally distilled {max(1, distilled // 2)} prior turn(s) ({distilled} entries) into working memory; retrying on {target.upper()}")
                     try:
                         agent = await self.get_or_switch_local_agent(target)
                         t_start = time.perf_counter()
@@ -2432,11 +2585,22 @@ class MultiGpuHybridSession:
             if not self.json_output:
                 say.warn("Model returned an empty response, skipping history entry to prevent API errors")
 
-        # Proactive autocompact
-        if self.autocompact_threshold > 0 and len(self.history) // 2 >= self.autocompact_threshold:
+        # Proactive autocompact (threshold turns OR >=75% token watermark)
+        ctx_m = self.get_context_metrics(target)
+        watermark_hit = (
+            target != "cloud"
+            and ctx_m.get("max_ctx")
+            and ctx_m.get("tokens", 0) >= int(ctx_m["max_ctx"] * 0.75)
+            and len(self.history) > 2
+        )
+        turn_thresh_hit = (self.autocompact_threshold > 0 and len(self.history) // 2 >= self.autocompact_threshold)
+
+        if turn_thresh_hit or watermark_hit:
+            reason = "tokens >= 75% limit" if watermark_hit else f"threshold {self.autocompact_threshold} turns"
             removed = await asyncio.to_thread(self.compact_history, silent=True)
             if removed > 0:
-                say.step(f"auto-compacted {removed} old turns into a summary (threshold {self.autocompact_threshold})")
+                await self.reset_local_agent()
+                say.step(f"auto-compacted {max(1, removed // 2)} old turn(s) into a summary ({reason})")
         else:
             self.trigger_background_synthesis()
             self._schedule_epoch_compaction()

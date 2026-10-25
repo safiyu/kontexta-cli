@@ -358,3 +358,239 @@ def test_cloud_review_fallback_when_no_api_key():
 
     asyncio.run(_test())
 
+
+def test_brainstorm_skip_cloud_spec_interactive():
+    async def _test():
+        session = MagicMock()
+        session.active_target = "rocm"
+        session.checkpointer = MagicMock()
+
+        workflow = AutonomousBrainstormWorkflow(session)
+        workflow._prompt_spec_skip = AsyncMock(return_value="i")
+        workflow._phase1_generate_and_approve_spec = AsyncMock()
+        workflow._phase2_and_3_implement_and_verify = AsyncMock(return_value=True)
+        workflow._phase4_dual_review_and_gate = AsyncMock(return_value=True)
+        workflow._phase5_commit_and_journal = AsyncMock(return_value="abcdef1234567890abcdef1234567890abcdef12")
+
+        res = await workflow.run("direct idea", memory_sync_enabled=True)
+        assert res is True
+        # Phase 1 should NOT be called when skip_spec is chosen
+        workflow._phase1_generate_and_approve_spec.assert_not_called()
+        # Phase 2 & 3 should be called directly with generated BrainstormSpec
+        assert workflow._phase2_and_3_implement_and_verify.call_count == 1
+        spec_arg = workflow._phase2_and_3_implement_and_verify.call_args[0][0]
+        assert isinstance(spec_arg, BrainstormSpec)
+        assert "direct idea" in spec_arg.title
+        assert "direct idea" in spec_arg.raw_markdown
+
+    asyncio.run(_test())
+
+
+def test_brainstorm_cancel_at_setup_prompt():
+    async def _test():
+        session = MagicMock()
+        workflow = AutonomousBrainstormWorkflow(session)
+        workflow._prompt_spec_skip = AsyncMock(return_value="c")
+        workflow._phase1_generate_and_approve_spec = AsyncMock()
+        workflow._phase2_and_3_implement_and_verify = AsyncMock()
+
+        res = await workflow.run("cancelled idea")
+        assert res is False
+        workflow._phase1_generate_and_approve_spec.assert_not_called()
+        workflow._phase2_and_3_implement_and_verify.assert_not_called()
+
+    asyncio.run(_test())
+
+
+def test_brainstorm_skip_cloud_spec_cli_flags():
+    async def _test():
+        session = MagicMock()
+        ctx = MagicMock()
+
+        with patch.object(AutonomousBrainstormWorkflow, "run", new_callable=AsyncMock) as mock_run:
+            mock_run.return_value = True
+            await cli.COMMANDS["/brainstorm"](session, "--skip-spec Implement redis queue", ctx)
+            mock_run.assert_called_once_with(
+                idea="Implement redis queue",
+                memory_sync_enabled=session.memory_sync_enabled,
+                skip_spec=True,
+            )
+
+        with patch.object(AutonomousBrainstormWorkflow, "run", new_callable=AsyncMock) as mock_run:
+            mock_run.return_value = True
+            await cli.COMMANDS["/brainstorm"](session, "--direct Build sqlite adapter", ctx)
+            mock_run.assert_called_once_with(
+                idea="Build sqlite adapter",
+                memory_sync_enabled=session.memory_sync_enabled,
+                skip_spec=True,
+            )
+
+    asyncio.run(_test())
+
+
+def test_brainstorm_gate1_skip_to_implementation():
+    async def _test():
+        session = MagicMock()
+        workflow = AutonomousBrainstormWorkflow(session)
+        workflow._stream_from_target = AsyncMock(return_value="# Spec\n## Commit Message\nfeat: test\n")
+
+        with patch("rich.prompt.Prompt.ask", return_value="s"):
+            spec = await workflow._phase1_generate_and_approve_spec("skip at gate 1")
+            assert spec is not None
+            assert "skip at gate 1" in spec.title
+            assert "Implementation Goal" in spec.raw_markdown
+
+    asyncio.run(_test())
+
+
+def test_brainstorm_id_generation_and_initial_display(tmp_path):
+    async def _test():
+        session = MagicMock()
+        session._repo_root = str(tmp_path)
+        workflow = AutonomousBrainstormWorkflow(session)
+
+        bs_id = workflow.generate_brainstorm_id("Add Multi-Page Selection Support")
+        assert bs_id.startswith("bs_add_multi_page")
+        assert len(bs_id.split("_")[-1]) == 6
+
+        workflow._prompt_spec_skip = AsyncMock(return_value="c")
+        with patch("rich.console.Console.print") as mock_print:
+            res = await workflow.run("Add Multi-Page Selection Support")
+            assert res is False
+            # Check that panel or output contained the brainstorm id
+            printed_texts = []
+            for call in mock_print.call_args_list:
+                for arg in call[0]:
+                    if hasattr(arg, "renderable"):
+                        printed_texts.append(str(arg.renderable))
+                    else:
+                        printed_texts.append(str(arg))
+            full_out = " ".join(printed_texts)
+            assert workflow.brainstorm_id in full_out
+            assert f"/resume {workflow.brainstorm_id}" in full_out
+
+    asyncio.run(_test())
+
+
+def test_brainstorm_find_and_resume_implementation(tmp_path):
+    async def _test():
+        session = MagicMock()
+        session._repo_root = str(tmp_path)
+        workflow = AutonomousBrainstormWorkflow(session)
+
+        spec = BrainstormSpec(
+            title="Saved Feature Spec",
+            commit_message="feat: saved feature",
+            summary="A saved feature summary",
+            target_files=["core/test.py"],
+            implementation_steps=["Step 1"],
+            test_command="pytest",
+            raw_markdown="# Spec",
+        )
+        workflow.brainstorm_id = "bs_saved_feature_123456"
+        workflow.idea = "Saved Feature Spec"
+        workflow.skip_spec = True
+
+        saved_path = workflow._save_state(phase="implementation", spec=spec)
+        assert saved_path is not None
+        assert "bs_saved_feature_123456" in saved_path
+
+        # Test lookup by ID, partial, and file
+        found_exact = AutonomousBrainstormWorkflow.find_brainstorm("bs_saved_feature_123456", repo_dir=str(tmp_path))
+        assert found_exact == saved_path
+        found_partial = AutonomousBrainstormWorkflow.find_brainstorm("saved_feature", repo_dir=str(tmp_path))
+        assert found_partial == saved_path
+
+        # Resume execution
+        resume_workflow = AutonomousBrainstormWorkflow(session)
+        resume_workflow._phase1_generate_and_approve_spec = AsyncMock()
+        resume_workflow._phase2_and_3_implement_and_verify = AsyncMock(return_value=True)
+        resume_workflow._phase4_dual_review_and_gate = AsyncMock(return_value=True)
+        resume_workflow._phase5_commit_and_journal = AsyncMock(return_value="abcdef123456")
+
+        success = await resume_workflow.resume_from_file(saved_path)
+        assert success is True
+        # Phase 1 should NOT be called because it resumed at implementation phase
+        resume_workflow._phase1_generate_and_approve_spec.assert_not_called()
+        resume_workflow._phase2_and_3_implement_and_verify.assert_called_once()
+        resume_workflow._phase4_dual_review_and_gate.assert_called_once()
+        resume_workflow._phase5_commit_and_journal.assert_called_once()
+
+    asyncio.run(_test())
+
+
+def test_brainstorm_resume_from_review_phase(tmp_path):
+    async def _test():
+        session = MagicMock()
+        session._repo_root = str(tmp_path)
+        workflow = AutonomousBrainstormWorkflow(session)
+
+        spec = BrainstormSpec(
+            title="Review Phase Spec",
+            commit_message="feat: review phase",
+            summary="Review phase summary",
+            target_files=["core/test.py"],
+            implementation_steps=[],
+            test_command="pytest",
+            raw_markdown="# Spec",
+        )
+        workflow.brainstorm_id = "bs_review_feat_654321"
+        saved_path = workflow._save_state(phase="review", spec=spec, idea="Review Phase Spec")
+
+        resume_workflow = AutonomousBrainstormWorkflow(session)
+        resume_workflow._phase1_generate_and_approve_spec = AsyncMock()
+        resume_workflow._phase2_and_3_implement_and_verify = AsyncMock()
+        resume_workflow._phase4_dual_review_and_gate = AsyncMock(return_value=True)
+        resume_workflow._phase5_commit_and_journal = AsyncMock(return_value="1234567890ab")
+
+        success = await resume_workflow.resume_from_file(saved_path)
+        assert success is True
+        resume_workflow._phase1_generate_and_approve_spec.assert_not_called()
+        resume_workflow._phase2_and_3_implement_and_verify.assert_not_called()
+        resume_workflow._phase4_dual_review_and_gate.assert_called_once()
+        resume_workflow._phase5_commit_and_journal.assert_called_once()
+
+    asyncio.run(_test())
+
+
+def test_cli_resume_brainstorm_commands(tmp_path):
+    async def _test():
+        session = MagicMock()
+        session._repo_root = str(tmp_path)
+        ctx = MagicMock()
+
+        # Create a mock brainstorm state
+        workflow = AutonomousBrainstormWorkflow(session)
+        workflow.brainstorm_id = "bs_cli_test_112233"
+        spec = BrainstormSpec(
+            title="CLI Test",
+            commit_message="feat: cli test",
+            summary="cli summary",
+            target_files=[],
+            implementation_steps=[],
+            test_command="pytest",
+            raw_markdown="# Spec",
+        )
+        saved_path = workflow._save_state(phase="implementation", spec=spec, idea="CLI Test")
+
+        # 1. /resume <brainstorm_id>
+        with patch.object(AutonomousBrainstormWorkflow, "resume_from_file", new_callable=AsyncMock) as mock_resume:
+            mock_resume.return_value = True
+            await cli.COMMANDS["/resume"](session, "bs_cli_test_112233", ctx)
+            mock_resume.assert_called_once_with(saved_path, memory_sync_enabled=session.memory_sync_enabled)
+
+        # 2. /brainstorm --resume <brainstorm_id>
+        with patch.object(AutonomousBrainstormWorkflow, "resume_from_file", new_callable=AsyncMock) as mock_resume:
+            mock_resume.return_value = True
+            await cli.COMMANDS["/brainstorm"](session, "--resume bs_cli_test_112233", ctx)
+            mock_resume.assert_called_once_with(saved_path, memory_sync_enabled=session.memory_sync_enabled)
+
+        # 3. /resume without arguments falls back to loading latest session
+        session.list_sessions.return_value = [{"file": "latest_session.json", "turns": 4, "saved_at": "2026-10-20T00:00:00", "size_kb": 1.2}]
+        session.load_session.return_value = True
+        await cli.COMMANDS["/resume"](session, "", ctx)
+        session.load_session.assert_called_once_with("latest_session.json")
+
+    asyncio.run(_test())
+
+

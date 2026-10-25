@@ -4,18 +4,32 @@ Dual-GPU executive pipeline (AMD ROCm + NVIDIA CUDA) with continuous background 
 Laya System 1 decision engine (~33ms ModernBERT), and Cloud Gemini fallback.
 """
 
-from .config import (
-    PORT_ROCM,
-    PORT_CUDA,
-    PORT_LLAMASHIFT,
-    PORT_LAYA,
-    DEFAULT_CLOUD_MODEL,
-    DEFAULT_LAYA_ENDPOINT,
-    DEFAULT_LLAMASHIFT_URL,
-    SESSIONS_DIR,
-    MCP_CONFIG_PATH,
-    OAUTH_TOKEN_PATH,
-)
+try:
+    from .config import (
+        PORT_ROCM,
+        PORT_CUDA,
+        PORT_LLAMASHIFT,
+        PORT_LAYA,
+        DEFAULT_CLOUD_MODEL,
+        DEFAULT_LAYA_ENDPOINT,
+        DEFAULT_LLAMASHIFT_URL,
+        SESSIONS_DIR,
+        MCP_CONFIG_PATH,
+        OAUTH_TOKEN_PATH,
+    )
+except (ImportError, ValueError):
+    from config import (
+        PORT_ROCM,
+        PORT_CUDA,
+        PORT_LLAMASHIFT,
+        PORT_LAYA,
+        DEFAULT_CLOUD_MODEL,
+        DEFAULT_LAYA_ENDPOINT,
+        DEFAULT_LLAMASHIFT_URL,
+        SESSIONS_DIR,
+        MCP_CONFIG_PATH,
+        OAUTH_TOKEN_PATH,
+    )
 
 # Heavy names load on first access so leaf modules (core.coordinator, core.prefs, ...) import without the SDK
 _LAZY = {

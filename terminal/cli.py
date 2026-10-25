@@ -187,6 +187,9 @@ COMMAND_USAGES = {
     "/ctx": "/ctx",
     "/compact": "/compact [<turns>]",
     "/last": "/last",
+    "/copy": "/copy",
+    "/yank": "/yank",
+    "/clipboard": "/clipboard",
     "/reload": "/reload",
     "/restart": "/restart",
     "/help": "/help [<group>]",
@@ -310,7 +313,7 @@ def _get_pt_session():
             style=style,
             complete_while_typing=True,
             complete_style=CompleteStyle.COLUMN,
-            reserve_space_for_menu=8,
+            reserve_space_for_menu=0,
         )
     except Exception:
         _pt_session = False
@@ -333,7 +336,21 @@ def _read_line(prompt: str, default: str = "") -> str:
             from prompt_toolkit.formatted_text import ANSI, FormattedText
             kw = {"default": default} if default else {}
             if _toolbar_provider:
-                return pt.prompt(ANSI(prompt), bottom_toolbar=lambda: FormattedText(_toolbar_fragments()), refresh_interval=1.0, **kw)
+                # Do not pass a periodic refresh_interval by default:
+                # periodic ANSI redraws trigger terminal auto-scroll on output and destroy
+                # active mouse selections when users scroll up to select multi-page text.
+                refresh_val = None
+                env_refresh = os.environ.get("KXTC_TOOLBAR_REFRESH", "").strip()
+                if env_refresh:
+                    try:
+                        refresh_val = float(env_refresh)
+                    except ValueError:
+                        refresh_val = None
+                pt.refresh_interval = refresh_val
+                kw_tb = {"bottom_toolbar": lambda: FormattedText(_toolbar_fragments())}
+                if refresh_val is not None:
+                    kw_tb["refresh_interval"] = refresh_val
+                return pt.prompt(ANSI(prompt), **kw_tb, **kw)
             return pt.prompt(ANSI(prompt), **kw)
     return input(prompt)
 
@@ -458,8 +475,15 @@ def _prompt_string(session) -> str:
 def _plain_pill(session) -> str:
     """One-line status for terminals without the live toolbar."""
     label = _TARGET_LABELS.get(str(session.active_target), str(session.active_target))
+    model = ""
+    try:
+        _, model = session._target_label_and_model(session.active_target)
+    except AttributeError:
+        pass
     tokens = session.get_context_metrics(session.active_target)["tokens"]
     shown = f"{tokens / 1000:.1f}k" if tokens >= 1000 else str(tokens)
+    if model:
+        return f"[{label} | {model} | {shown} ctx]"
     return f"[{label} | {shown} ctx]"
 
 
@@ -1117,7 +1141,7 @@ async def _cmd_save(session, arg, ctx):
     say.ok(f"Session saved to {session.save_session(arg or None)}")
 
 
-@command("/load", "/resume", group="Session", help="Resume a saved session by name/file, or '/resume' to load the latest")
+@command("/load", "/resume", group="Session", help="Resume a saved session by name/file, or resume an in-flight brainstorm by ID")
 async def _cmd_load(session, arg, ctx):
     target = arg.strip()
     if not target:
@@ -1127,10 +1151,33 @@ async def _cmd_load(session, arg, ctx):
         else:
             say.warn("Usage: /load <session_name_or_file> (no saved sessions found to resume).")
             return
+    else:
+        # Check if target is a saved brainstorm ID or brainstorm file path
+        from ..agents.brainstorm import AutonomousBrainstormWorkflow
+        workflow = AutonomousBrainstormWorkflow(session)
+        bs_path = AutonomousBrainstormWorkflow.find_brainstorm(target, repo_dir=workflow._repo_dir())
+        if bs_path:
+            ctx.task = asyncio.create_task(
+                workflow.resume_from_file(
+                    bs_path,
+                    memory_sync_enabled=getattr(session, "memory_sync_enabled", getattr(session, "kontexta_sync", True)),
+                )
+            )
+            try:
+                await ctx.task
+            except asyncio.CancelledError:
+                if console and RICH_AVAILABLE:
+                    console.print("[yellow][^C] Resumed brainstorm cancelled.[/yellow]")
+                else:
+                    say.warn("[^C] Resumed brainstorm cancelled.")
+            finally:
+                ctx.task = None
+            return
+
     if session.load_session(target):
         say.ok(f"Session '{target}' loaded! Restored {len(session.history)//2} turns.")
     else:
-        say.err(f"Could not find session '{target}'. Type /sessions to view available sessions.")
+        say.err(f"Could not find session or brainstorm '{target}'. Type /sessions to view available sessions.")
 
 
 @command("/sessions", group="Session", help="List saved sessions")
@@ -1186,6 +1233,35 @@ async def _cmd_last(session, arg, ctx):
     renderer = StreamRenderer(markdown=session.render_markdown)
     renderer.feed(text)
     renderer.stop()
+
+
+@command("/copy", "/yank", "/clipboard", group="Session", help="Copy the previous answer to clipboard")
+async def _cmd_copy(session, arg, ctx):
+    text = session.last_answer
+    if not text:
+        say.warn("No previous answer to copy.")
+        return
+    import subprocess
+    import shutil
+    copied = False
+    for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"], ["pbcopy"]):
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.run(cmd, input=text.encode("utf-8"), check=True, timeout=2)
+                copied = True
+                break
+            except Exception:
+                continue
+    if not copied and sys.stdout.isatty():
+        import base64
+        b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        sys.stdout.write(f"\033]52;c;{b64}\007")
+        sys.stdout.flush()
+        copied = True
+    if copied:
+        say.ok(f"Copied previous answer ({len(text)} chars) to clipboard.")
+    else:
+        say.warn("Could not copy to clipboard (no wl-copy/xclip/pbcopy).")
 
 
 def _reload_flags(prefs: dict, json_output: bool = False) -> list:
@@ -1401,19 +1477,61 @@ async def _cmd_tasks(session, arg, ctx):
 @command("/brainstorm", "/spec", "/plan", group="Agents", help="Spec-driven plan, build, review and commit workflow")
 async def _cmd_brainstorm(session, arg, ctx):
     idea = arg.strip()
+    skip_spec = None
+    tokens = idea.split()
+
+    if tokens and tokens[0].lower() in ("--resume", "-r", "resume"):
+        resume_target = " ".join(tokens[1:]).strip()
+        if not resume_target:
+            say.warn("Usage: /brainstorm --resume <brainstorm_id> (or /resume <brainstorm_id>)")
+            return True
+        from ..agents.brainstorm import AutonomousBrainstormWorkflow
+        workflow = AutonomousBrainstormWorkflow(session)
+        bs_path = AutonomousBrainstormWorkflow.find_brainstorm(resume_target, repo_dir=workflow._repo_dir())
+        if not bs_path:
+            say.err(f"Could not find brainstorm '{resume_target}'.")
+            return True
+        ctx.task = asyncio.create_task(
+            workflow.resume_from_file(
+                bs_path,
+                memory_sync_enabled=getattr(session, "memory_sync_enabled", getattr(session, "kontexta_sync", True)),
+            )
+        )
+        try:
+            await ctx.task
+        except asyncio.CancelledError:
+            if console and RICH_AVAILABLE:
+                console.print("[yellow][^C] Resumed brainstorm cancelled.[/yellow]")
+            else:
+                say.warn("[^C] Resumed brainstorm cancelled.")
+        finally:
+            ctx.task = None
+        return True
+
+    if tokens and tokens[0].lower() in ("--skip-spec", "--no-spec", "--direct", "-d", "--skip"):
+        skip_spec = True
+        idea = " ".join(tokens[1:]).strip()
+    elif tokens and tokens[0].lower() in ("--spec", "--cloud"):
+        skip_spec = False
+        idea = " ".join(tokens[1:]).strip()
+
     if not idea:
         if console and RICH_AVAILABLE:
-            console.print("[yellow]Usage: /brainstorm <architectural idea or feature spec>[/yellow]")
+            console.print("[yellow]Usage: /brainstorm [--skip-spec|--direct|--resume] <idea_or_id>[/yellow]")
         else:
-            say.warn("Usage: /brainstorm <architectural idea or feature spec>")
+            say.warn("Usage: /brainstorm [--skip-spec|--direct|--resume] <idea_or_id>")
         return True
     from ..agents.brainstorm import AutonomousBrainstormWorkflow
     workflow = AutonomousBrainstormWorkflow(session)
+    kwargs = {
+        "idea": idea,
+        "memory_sync_enabled": getattr(session, "memory_sync_enabled", getattr(session, "kontexta_sync", True)),
+    }
+    if skip_spec is not None:
+        kwargs["skip_spec"] = skip_spec
+
     ctx.task = asyncio.create_task(
-        workflow.run(
-            idea=idea,
-            memory_sync_enabled=getattr(session, "memory_sync_enabled", getattr(session, "kontexta_sync", True)),
-        )
+        workflow.run(**kwargs)
     )
     try:
         await ctx.task
@@ -1701,11 +1819,14 @@ async def interactive_loop(session: MultiGpuHybridSession):
     ctx = _LoopCtx(loop)
 
     def _sigint_handler():
-        ctx.sigint += 1
         if ctx.task and not ctx.task.done():
             say.warn("[^C] Cancelling request...")
             ctx.task.cancel()
-        elif ctx.read_fut and not ctx.read_fut.done():
+            ctx.sigint = 0
+            return
+
+        ctx.sigint += 1
+        if ctx.read_fut and not ctx.read_fut.done():
             if ctx.sigint >= 2:
                 say.dim("Exiting session.")
                 ctx.read_fut.set_exception(_ExitSession())
@@ -1725,7 +1846,7 @@ async def interactive_loop(session: MultiGpuHybridSession):
                     say.dim(f"» (sending queued input: {user_input!r})")
             else:
                 try:
-                    if not session.json_output and not _toolbar_active():
+                    if not session.json_output:
                         say.dim(_plain_pill(session))
                     prefill = ctx.queued_input
                     ctx.queued_input = ""
@@ -2131,6 +2252,16 @@ async def main():
         return req.shm_path
     finally:
         await session.close()
+        try:
+            curr = asyncio.current_task()
+            tasks = [t for t in asyncio.all_tasks() if t is not curr]
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            _loop = asyncio.get_running_loop()
+            await _loop.shutdown_asyncgens()
+        except Exception:
+            pass
     return None
 
 

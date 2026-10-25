@@ -42,3 +42,6 @@ scratch/
 
 # Test caches
 .pytest_cache/
+
+# Autonomous Brainstorm Plans
+docs/plans/

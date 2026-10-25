@@ -40,6 +40,11 @@ def isolated_state(monkeypatch, tmp_path):
 
 
 @pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.fixture
 def git_repo(tmp_path, monkeypatch):
     """A temp git repo with one commit; cwd is switched into it."""
     def run(*a):

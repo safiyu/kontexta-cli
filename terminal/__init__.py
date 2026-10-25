@@ -1,6 +1,6 @@
 """Terminal UI styling, interactive REPL loop, and keyboard interrupt listeners."""
 
-from .ui import UI, RICH_AVAILABLE, console, start_status, stop_status
+from .ui import UI, RICH_AVAILABLE, console, start_status, stop_status, SingleLineThoughtTicker
 from .esc_listener import EscListener
 
 
@@ -18,6 +18,7 @@ __all__ = [
     "console",
     "start_status",
     "stop_status",
+    "SingleLineThoughtTicker",
     "EscListener",
     "read_input_prompt",
     "interactive_loop",

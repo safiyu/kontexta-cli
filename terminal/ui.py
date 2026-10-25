@@ -1,9 +1,12 @@
 """Terminal styling, curated 256-color palette, and box decorations."""
+from __future__ import annotations
 
 import os
 import re
 import sys
-from typing import Any
+import time
+import shutil
+from typing import Any, Optional
 
 try:
     from rich.console import Console, Group
@@ -245,10 +248,127 @@ _TABLE_RE = re.compile(r"^\s*\|")
 _QUOTE_RE = re.compile(r"^\s{0,3}>")
 
 
+class SingleLineThoughtTicker:
+    """
+    Streams model thinking on a single ephemeral terminal line:
+      💭 thinking: checking save_state_async callers in download_service.py...
+    Automatically clears itself (\r\033[2K) whenever a tool call or final answer prints.
+    Also transparently intercepts inline <think>...</think> tags if llama-server
+    was started without --reasoning-format deepseek.
+    """
+
+    _spinners = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = bool(enabled and (sys.stdout.isatty() or os.environ.get("KXTC_FORCE_TICKER") == "1"))
+        self._buf: str = ""
+        self._visible: bool = False
+        self._in_inline_think: bool = False
+        self._tag_carry: str = ""
+        self._tick: int = 0
+        self._last_render: float = 0.0
+
+    def feed_thought(self, delta: str) -> None:
+        """Feed a chunk from native `response.thoughts`."""
+        if not self.enabled or not delta:
+            return
+        # Collapse newlines and multiple spaces into a clean single-line stream
+        clean = re.sub(r"\s+", " ", delta)
+        self._buf = (self._buf + clean)[-240:]
+        self._render()
+
+    def filter_and_feed_token(self, token: str) -> str:
+        """
+        Inspects normal content tokens in case local llama-server emits raw
+        <think>...</think> tags inside `content` instead of `reasoning_content`.
+        Returns only the non-thought answer text to print.
+        """
+        if not token:
+            return ""
+
+        text = self._tag_carry + token
+        self._tag_carry = ""
+
+        # Hold back partial '<think' or '</think' tag fragments at chunk boundaries
+        for partial in ("<think>", "</think>"):
+            for i in range(1, len(partial)):
+                if text.endswith(partial[:i]):
+                    self._tag_carry = text[-i:]
+                    text = text[:-i]
+                    break
+
+        out_answer: list[str] = []
+        while text:
+            if not self._in_inline_think:
+                idx = text.find("<think>")
+                if idx == -1:
+                    out_answer.append(text)
+                    break
+                if idx > 0:
+                    out_answer.append(text[:idx])
+                self._in_inline_think = True
+                text = text[idx + 7 :]
+            else:
+                idx = text.find("</think>")
+                if idx == -1:
+                    self.feed_thought(text)
+                    break
+                if idx > 0:
+                    self.feed_thought(text[:idx])
+                self._in_inline_think = False
+                self.clear()
+                text = text[idx + 8 :].lstrip("\n")
+
+        ans = "".join(out_answer)
+        if ans:
+            # As soon as real answer text arrives, erase the thinking ticker!
+            self.clear()
+        return ans
+
+    def flush_carry(self) -> str:
+        """Flushes any pending tag carry if the stream ended without completing a tag."""
+        carry = self._tag_carry
+        self._tag_carry = ""
+        return carry
+
+    def clear(self) -> None:
+        """Erases the current thinking line completely so tool logs/answers print cleanly."""
+        if self._visible and self.enabled:
+            sys.stdout.write("\r\033[2K")
+            sys.stdout.flush()
+            self._visible = False
+        self._buf = ""
+        self._in_inline_think = False
+
+    def _render(self) -> None:
+        now = time.monotonic()
+        # Cap redraw rate at ~25 FPS so fast local token streams don't flicker
+        if (now - self._last_render) < 0.04 and self._visible:
+            return
+        self._last_render = now
+        self._tick += 1
+
+        cols = shutil.get_terminal_size((100, 24)).columns
+        prefix = f"  {self._spinners[self._tick % len(self._spinners)]} thinking: "
+        max_len = max(20, cols - len(prefix) - 4)
+
+        snippet = self._buf.strip()
+        if not snippet:
+            return
+        if len(snippet) > max_len:
+            snippet = "…" + snippet[-(max_len - 1) :]
+
+        # \r returns to column 0, \033[2K clears the line, \033[2m\033[3m dims & italicizes
+        line = f"\r\033[2K\033[2m\033[3m{prefix}{snippet}\033[0m"
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        self._visible = True
+
+
 class StreamRenderer:
     """Streams model output: block-rendered Markdown with rich, raw tokens otherwise."""
 
-    def __init__(self, markdown: bool = True, enabled: bool = True):
+    def __init__(self, markdown: bool = True, enabled: bool = True, ticker: Optional[SingleLineThoughtTicker] = None):
         self.enabled = enabled
         self._md = bool(markdown and RICH_AVAILABLE and enabled)
         self._buf = ""
@@ -257,10 +377,15 @@ class StreamRenderer:
         self._pending: list = []
         self._kind = ""
         self.started = False
+        self.ticker = ticker
 
     def feed(self, text: str):
         if not self.enabled or not text:
             return
+        if self.ticker:
+            text = self.ticker.filter_and_feed_token(text)
+            if not text:
+                return
         self.started = True
         if self._md:
             self._buf += text
@@ -365,6 +490,8 @@ class StreamRenderer:
 
     def stop(self):
         """Finalizes output; safe to call multiple times."""
+        if self.ticker:
+            self.ticker.clear()
         if self._md:
             if self._buf:
                 self._process_line(self._buf.rstrip("\r"))
@@ -381,6 +508,16 @@ class StreamRenderer:
 
 
 _active_status = None
+_active_thought_ticker: Optional[SingleLineThoughtTicker] = None
+
+
+def set_active_ticker(ticker: Optional[SingleLineThoughtTicker]) -> None:
+    global _active_thought_ticker
+    _active_thought_ticker = ticker
+
+
+def get_active_ticker() -> Optional[SingleLineThoughtTicker]:
+    return _active_thought_ticker
 
 
 def start_status(msg: str = "Thinking & generating response..."):
@@ -404,13 +541,18 @@ def start_status(msg: str = "Thinking & generating response..."):
 
 def stop_status():
     """Stops and clears any active Rich status spinner from the terminal."""
-    global _active_status
+    global _active_status, _active_thought_ticker
     if _active_status is not None:
         try:
             _active_status.stop()
         except Exception:
             pass
         _active_status = None
+    if _active_thought_ticker is not None:
+        try:
+            _active_thought_ticker.clear()
+        except Exception:
+            pass
 
 
 async def render_turn_live(session, prompt: str, cancel_event=None) -> Any:

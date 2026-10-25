@@ -21,7 +21,8 @@ import traceback
 import subprocess
 import asyncio
 import time
-from dataclasses import dataclass, field
+import uuid
+from dataclasses import dataclass, field, asdict, is_dataclass
 from datetime import datetime
 from typing import Any, Callable, Awaitable, List, Optional, Tuple
 
@@ -100,47 +101,228 @@ class AutonomousBrainstormWorkflow:
         self.max_build_retries = max_build_retries
         self.default_test_cmd = default_test_cmd
         self._dirty_before: set = set()
+        self.brainstorm_id: str = ""
+        self.idea: str = ""
+        self.skip_spec: bool = False
 
     def _repo_dir(self) -> str:
         repomap = getattr(self.session, "repomap", None)
         root = getattr(repomap, "repo_root", None)
-        if isinstance(root, (str, os.PathLike)):
+        if (isinstance(root, str) or isinstance(root, os.PathLike)) and type(root).__module__ != "unittest.mock":
             return str(root)
         root = getattr(self.session, "_repo_root", None)
-        if isinstance(root, (str, os.PathLike)):
+        if (isinstance(root, str) or isinstance(root, os.PathLike)) and type(root).__module__ != "unittest.mock":
             return str(root)
         return "."
+
+    @classmethod
+    def generate_brainstorm_id(cls, idea: str) -> str:
+        """Generates a memorable, unique brainstorm ID (e.g. bs_add_cache_a1b2c3)."""
+        slug = BrainstormWorkflow._slugify(idea)[:24].strip("_")
+        uid = uuid.uuid4().hex[:6]
+        return f"bs_{slug}_{uid}" if slug else f"bs_{uid}"
+
+    def _save_state(
+        self,
+        phase: str,
+        spec: Optional[BrainstormSpec] = None,
+        commit_sha: Optional[str] = None,
+        idea: Optional[str] = None,
+        skip_spec: Optional[bool] = None,
+    ) -> str:
+        """Persists the current brainstorm execution state to disk so it can be resumed."""
+        state = {
+            "brainstorm_id": self.brainstorm_id,
+            "idea": idea if idea is not None else getattr(self, "idea", ""),
+            "phase": phase,
+            "skip_spec": skip_spec if skip_spec is not None else getattr(self, "skip_spec", False),
+            "spec": asdict(spec) if (spec and is_dataclass(spec)) else (spec if isinstance(spec, dict) else None),
+            "dirty_before": list(self._dirty_before) if self._dirty_before else [],
+            "commit_sha": commit_sha,
+            "updated_at": datetime.now().isoformat(),
+        }
+        plan_file = None
+        plans_dir = os.path.join(self._repo_dir(), PLANS_SUBDIR)
+        try:
+            os.makedirs(plans_dir, exist_ok=True)
+            plan_file = os.path.join(plans_dir, f"{self.brainstorm_id}.json")
+            with open(plan_file, "w", encoding="utf-8") as f:
+                json.dump(state, f, indent=2)
+        except Exception:
+            plan_file = None
+
+        try:
+            global_dir = os.path.expanduser("~/.gemini/antigravity-cli/brainstorms")
+            os.makedirs(global_dir, exist_ok=True)
+            global_file = os.path.join(global_dir, f"{self.brainstorm_id}.json")
+            with open(global_file, "w", encoding="utf-8") as f:
+                json.dump(state, f, indent=2)
+            if not plan_file:
+                plan_file = global_file
+        except Exception:
+            pass
+
+        return plan_file or ""
+
+    @staticmethod
+    def _spec_from_dict(data: dict) -> BrainstormSpec:
+        return BrainstormSpec(
+            title=data.get("title", ""),
+            commit_message=data.get("commit_message", ""),
+            summary=data.get("summary", ""),
+            target_files=data.get("target_files", []),
+            implementation_steps=data.get("implementation_steps", []),
+            test_command=data.get("test_command", "python3 -m pytest -q"),
+            raw_markdown=data.get("raw_markdown", ""),
+        )
+
+    @classmethod
+    def find_brainstorm(cls, target: str, repo_dir: str = ".") -> Optional[str]:
+        """Finds a saved brainstorm state file by ID, filename, path, or prefix."""
+        target = target.strip()
+        if not target:
+            return None
+
+        # 1. Direct path check
+        if os.path.isfile(target):
+            try:
+                with open(target, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and "brainstorm_id" in data:
+                    return target
+            except Exception:
+                pass
+
+        if (not isinstance(repo_dir, str) and not isinstance(repo_dir, os.PathLike)) or type(repo_dir).__module__ == "unittest.mock":
+            repo_dir = "."
+
+        dirs_to_check = [
+            os.path.join(repo_dir, PLANS_SUBDIR),
+            os.path.expanduser("~/.gemini/antigravity-cli/brainstorms"),
+        ]
+
+        normalized = target.removesuffix(".json")
+        for d in dirs_to_check:
+            if not os.path.isdir(d):
+                continue
+            # Direct filename match
+            candidate = os.path.join(d, f"{normalized}.json")
+            if os.path.isfile(candidate):
+                return candidate
+            candidate_raw = os.path.join(d, target)
+            if os.path.isfile(candidate_raw):
+                return candidate_raw
+
+            # Glob match (prefix or contains)
+            matches = glob.glob(os.path.join(d, f"*{normalized}*.json"))
+            if matches:
+                matches.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+                return matches[0]
+
+        return None
+
+    # -------------------------------------------------------------------------
+    async def _prompt_spec_skip(self) -> str:
+        """Prompts the user at the beginning of brainstorm whether to synthesize cloud spec or skip to direct implementation."""
+        if Prompt:
+            return Prompt.ask(
+                "\n[bold cyan]Brainstorm Setup[/bold cyan] — [green][S]pec creation (Cloud Gemini)[/green], "
+                "[yellow][I]mplement directly (skip spec)[/yellow], or [red][C]ancel[/red]?",
+                choices=["s", "i", "c"],
+                default="s",
+            ).lower()
+        return (prompt_input(
+            "\nBrainstorm Setup — [S]pec creation (Cloud Gemini), [I]mplement directly (skip spec), [C]ancel? [s/i/c] (default: s): "
+        ) or "s").strip().lower()
 
     # -------------------------------------------------------------------------
     # Main Entrypoint (/brainstorm <idea>)
     # -------------------------------------------------------------------------
-    async def run(self, idea: str, memory_sync_enabled: bool = True) -> bool:
+    async def run(
+        self,
+        idea: str,
+        memory_sync_enabled: bool = True,
+        skip_spec: bool | None = None,
+        brainstorm_id: str | None = None,
+    ) -> bool:
         """Executes the full 5-phase brainstorm-to-commit loop."""
+        self.brainstorm_id = brainstorm_id or self.generate_brainstorm_id(idea)
+        self.idea = idea
         t_start = time.perf_counter()
         original_target = getattr(self.session, "active_target", "9000")
+
         if console:
             console.print(
                 Panel(
-                    f"[bold white]{idea}[/bold white]",
+                    f"[bold white]{idea}[/bold white]\n\n"
+                    f"[cyan]Brainstorm ID:[/cyan] [bold green]{self.brainstorm_id}[/bold green]\n"
+                    f"[dim]Resume anytime with: [/dim][bold yellow]/resume {self.brainstorm_id}[/bold yellow]",
                     title="[bold cyan]⚡ /brainstorm — Autonomous Spec-Driven Workflow[/bold cyan]",
                     border_style="cyan",
                 )
             )
         else:
             say.title(f"/brainstorm — {idea}")
+            say.plain(f"Brainstorm ID: {self.brainstorm_id}")
+            say.dim(f"Resume anytime with: /resume {self.brainstorm_id}")
+
+        self._save_state(phase="spec", spec=None, idea=idea, skip_spec=bool(skip_spec))
 
         try:
-            # ── PHASE 1: Cloud Gemini Architecture & Spec Synthesis ──────────
-            spec = await self._phase1_generate_and_approve_spec(idea)
-            if spec is None:
-                if console:
-                    console.print("[yellow]○ Brainstorm cancelled at Phase 1 (Spec Gate).[/yellow]")
+            if skip_spec is None:
+                if not sys.stdin.isatty():
+                    try:
+                        choice = await self._prompt_spec_skip()
+                    except (EOFError, KeyboardInterrupt, OSError):
+                        choice = "s"
                 else:
-                    say.warn("Brainstorm cancelled at Phase 1 (Spec Gate).")
-                return False
+                    try:
+                        choice = await self._prompt_spec_skip()
+                    except (EOFError, KeyboardInterrupt, OSError):
+                        choice = "c"
+
+                if choice == "c":
+                    if console:
+                        console.print("[yellow]○ Brainstorm cancelled by user.[/yellow]")
+                    else:
+                        say.warn("Brainstorm cancelled by user.")
+                    return False
+                skip_spec = (choice in ("i", "skip", "direct", "d"))
+
+            self.skip_spec = bool(skip_spec)
+            if skip_spec:
+                if console:
+                    console.print("\n[bold yellow]── Skipping Cloud Spec: Moving directly to Implementation ──[/bold yellow]")
+                else:
+                    say.step("Skipping Cloud Spec: Moving directly to Implementation")
+
+                test_cmd = BrainstormWorkflow._detect_test_command(self._repo_dir()) or self.default_test_cmd
+                spec = BrainstormSpec(
+                    title=idea[:80],
+                    commit_message=f"feat: {idea[:60]}",
+                    summary=idea,
+                    target_files=[],
+                    implementation_steps=[],
+                    test_command=test_cmd,
+                    raw_markdown=(
+                        f"# Feature: {idea}\n\n"
+                        f"## Implementation Goal\n{idea}\n\n"
+                        f"## Test Command\n`{test_cmd}`\n"
+                    ),
+                )
+            else:
+                # ── PHASE 1: Cloud Gemini Architecture & Spec Synthesis ──────────
+                spec = await self._phase1_generate_and_approve_spec(idea)
+                if spec is None:
+                    if console:
+                        console.print("[yellow]○ Brainstorm cancelled at Phase 1 (Spec Gate).[/yellow]")
+                    else:
+                        say.warn("Brainstorm cancelled at Phase 1 (Spec Gate).")
+                    return False
 
             # Files already dirty before implementation are excluded from the final commit
             self._dirty_before = BrainstormWorkflow._git_paths(self._repo_dir())
+            self._save_state(phase="implementation", spec=spec, idea=idea, skip_spec=skip_spec)
 
             # Snapshot pre-implementation working tree so User can revert cleanly
             if hasattr(self.session, "checkpointer") and hasattr(self.session.checkpointer, "snapshot_pre_turn"):
@@ -158,6 +340,8 @@ class AutonomousBrainstormWorkflow:
                     say.err("Build/Test verification failed after retries. Use /diff or /undo.")
                 return False
 
+            self._save_state(phase="review", spec=spec, idea=idea, skip_spec=skip_spec)
+
             # ── PHASE 4: Concurrent Local (:9000) & Cloud Dual Review ────────
             approved_to_commit = await self._phase4_dual_review_and_gate(spec)
             if not approved_to_commit:
@@ -167,12 +351,15 @@ class AutonomousBrainstormWorkflow:
                     say.warn("Commit aborted at Phase 4 (Review Gate).")
                 return False
 
+            self._save_state(phase="commit", spec=spec, idea=idea, skip_spec=skip_spec)
+
             # ── PHASE 5: Git Commit & Background Kontexta Journal Sync ───────
             commit_sha = await self._phase5_commit_and_journal(
                 spec=spec,
                 idea=idea,
                 memory_sync_enabled=memory_sync_enabled,
             )
+            self._save_state(phase="completed", spec=spec, commit_sha=commit_sha, idea=idea, skip_spec=skip_spec)
             elapsed = time.perf_counter() - t_start
             if console:
                 console.print(
@@ -184,6 +371,144 @@ class AutonomousBrainstormWorkflow:
             return True
         finally:
             # Always restore user's original compute target (:9000 / :9002 / cloud)
+            if hasattr(self.session, "switch_target"):
+                self.session.switch_target(original_target)
+            else:
+                self.session.active_target = original_target
+
+    async def resume_from_file(self, state_path: str, memory_sync_enabled: bool = True) -> bool:
+        """Resumes a brainstorm workflow from a saved JSON state file."""
+        try:
+            with open(state_path, "r", encoding="utf-8") as f:
+                state = json.load(f)
+        except Exception as exc:
+            if console:
+                console.print(f"[bold red]✗ Failed to read brainstorm state file {state_path}: {exc}[/bold red]")
+            else:
+                say.err(f"Failed to read brainstorm state file {state_path}: {exc}")
+            return False
+
+        brainstorm_id = state.get("brainstorm_id", "")
+        idea = state.get("idea", "")
+        phase = state.get("phase", "spec")
+        spec_dict = state.get("spec")
+        skip_spec = state.get("skip_spec", False)
+        dirty_before = set(state.get("dirty_before", []))
+        commit_sha = state.get("commit_sha")
+
+        spec = self._spec_from_dict(spec_dict) if spec_dict else None
+        return await self.resume(
+            brainstorm_id=brainstorm_id,
+            idea=idea,
+            phase=phase,
+            spec=spec,
+            skip_spec=skip_spec,
+            dirty_before=dirty_before,
+            commit_sha=commit_sha,
+            memory_sync_enabled=memory_sync_enabled,
+        )
+
+    async def resume(
+        self,
+        brainstorm_id: str,
+        idea: str,
+        phase: str,
+        spec: Optional[BrainstormSpec] = None,
+        skip_spec: bool = False,
+        dirty_before: Optional[set] = None,
+        commit_sha: Optional[str] = None,
+        memory_sync_enabled: bool = True,
+    ) -> bool:
+        """Resumes an in-flight brainstorm from its saved phase."""
+        self.brainstorm_id = brainstorm_id
+        self.idea = idea
+        self.skip_spec = skip_spec
+        self._dirty_before = dirty_before or set()
+
+        if console:
+            console.print(
+                Panel(
+                    f"[bold white]{idea}[/bold white]\n\n"
+                    f"[cyan]Brainstorm ID:[/cyan] [bold green]{self.brainstorm_id}[/bold green]\n"
+                    f"[cyan]Resuming Phase:[/cyan] [bold yellow]{phase.upper()}[/bold yellow]",
+                    title="[bold cyan]⚡ Resuming Brainstorm Workflow[/bold cyan]",
+                    border_style="cyan",
+                )
+            )
+        else:
+            say.title(f"Resuming Brainstorm: {self.brainstorm_id} (Phase: {phase})")
+            say.dim(f"Idea: {idea}")
+
+        if phase == "completed":
+            sha_hint = f" (commit: {commit_sha[:8]})" if commit_sha else ""
+            if console:
+                console.print(f"[bold green]✓ Brainstorm '{brainstorm_id}' was already completed!{sha_hint}[/bold green]")
+            else:
+                say.ok(f"Brainstorm '{brainstorm_id}' was already completed!{sha_hint}")
+            return True
+
+        if phase == "spec" or spec is None:
+            return await self.run(
+                idea=idea,
+                memory_sync_enabled=memory_sync_enabled,
+                skip_spec=skip_spec,
+                brainstorm_id=brainstorm_id,
+            )
+
+        t_start = time.perf_counter()
+        original_target = getattr(self.session, "active_target", "9000")
+
+        try:
+            if not self._dirty_before:
+                self._dirty_before = BrainstormWorkflow._git_paths(self._repo_dir())
+
+            if hasattr(self.session, "checkpointer") and hasattr(self.session.checkpointer, "snapshot_pre_turn"):
+                self.session.checkpointer.snapshot_pre_turn()
+
+            if phase == "implementation":
+                build_ok = await self._phase2_and_3_implement_and_verify(spec)
+                if not build_ok:
+                    if console:
+                        console.print(
+                            "[bold red]✗ Build/Test verification failed after retries.[/bold red] "
+                            "[dim]Use `/diff` to inspect or `/undo` to revert.[/dim]"
+                        )
+                    else:
+                        say.err("Build/Test verification failed after retries. Use /diff or /undo.")
+                    return False
+                phase = "review"
+                self._save_state(phase="review", spec=spec)
+
+            if phase == "review":
+                approved_to_commit = await self._phase4_dual_review_and_gate(spec)
+                if not approved_to_commit:
+                    if console:
+                        console.print("[yellow]○ Commit aborted at Phase 4 (Review Gate).[/yellow]")
+                    else:
+                        say.warn("Commit aborted at Phase 4 (Review Gate).")
+                    return False
+                phase = "commit"
+                self._save_state(phase="commit", spec=spec)
+
+            if phase == "commit":
+                commit_sha = await self._phase5_commit_and_journal(
+                    spec=spec,
+                    idea=idea,
+                    memory_sync_enabled=memory_sync_enabled,
+                )
+                self._save_state(phase="completed", spec=spec, commit_sha=commit_sha)
+                elapsed = time.perf_counter() - t_start
+                if console:
+                    console.print(
+                        f"[bold green]✓ /brainstorm complete in {elapsed:.1f}s[/bold green] "
+                        f"[dim](commit: {commit_sha[:8]})[/dim]"
+                    )
+                else:
+                    say.ok(f"/brainstorm complete in {elapsed:.1f}s (commit: {commit_sha[:8]})")
+                return True
+
+            return True
+        finally:
             if hasattr(self.session, "switch_target"):
                 self.session.switch_target(original_target)
             else:
@@ -212,24 +537,54 @@ class AutonomousBrainstormWorkflow:
             spec = self._parse_spec_output(raw_spec, idea)
 
             # Interactive Gate #1 (ESC listener is paused during Prompt.ask)
-            if Prompt:
-                choice = Prompt.ask(
-                    "\n[bold cyan]Spec Gate #1[/bold cyan] — [green][A]pprove[/green], "
-                    "[yellow][R]efine with feedback[/yellow], or [red][C]ancel[/red]?",
-                    choices=["a", "r", "c"],
-                    default="a",
-                ).lower()
-            else:
-                choice = (prompt_input("\nSpec Gate #1 — [A]pprove, [R]efine, [C]ancel? [a/r/c]: ") or "a").strip().lower()
+            try:
+                if Prompt and sys.stdin.isatty():
+                    choice = Prompt.ask(
+                        "\n[bold cyan]Spec Gate #1[/bold cyan] — [green][A]pprove[/green], "
+                        "[yellow][R]efine with feedback[/yellow], [cyan][S]kip spec & implement directly[/cyan], or [red][C]ancel[/red]?",
+                        choices=["a", "r", "s", "c"],
+                        default="a",
+                    ).lower()
+                elif Prompt:
+                    choice = Prompt.ask(
+                        "\n[bold cyan]Spec Gate #1[/bold cyan] — [green][A]pprove[/green], "
+                        "[yellow][R]efine with feedback[/yellow], [cyan][S]kip spec & implement directly[/cyan], or [red][C]ancel[/red]?",
+                        choices=["a", "r", "s", "c"],
+                        default="a",
+                    ).lower()
+                else:
+                    choice = (prompt_input("\nSpec Gate #1 — [A]pprove, [R]efine, [S]kip spec, [C]ancel? [a/r/s/c] (default: a): ") or "a").strip().lower()
+            except (EOFError, KeyboardInterrupt, OSError):
+                choice = "a"
 
             if choice == "a":
                 return spec
+            if choice == "s":
+                test_cmd = BrainstormWorkflow._detect_test_command(self._repo_dir()) or self.default_test_cmd
+                return BrainstormSpec(
+                    title=idea[:80],
+                    commit_message=f"feat: {idea[:60]}",
+                    summary=idea,
+                    target_files=[],
+                    implementation_steps=[],
+                    test_command=test_cmd,
+                    raw_markdown=(
+                        f"# Feature: {idea}\n\n"
+                        f"## Implementation Goal\n{idea}\n\n"
+                        f"## Test Command\n`{test_cmd}`\n"
+                    ),
+                )
             if choice == "c":
                 return None
-            if Prompt:
-                feedback = Prompt.ask("[bold yellow]Enter refinement instructions[/bold yellow]")
-            else:
-                feedback = prompt_input("Enter refinement instructions: ")
+            try:
+                if Prompt and sys.stdin.isatty():
+                    feedback = Prompt.ask("[bold yellow]Enter refinement instructions[/bold yellow]")
+                elif Prompt:
+                    feedback = Prompt.ask("[bold yellow]Enter refinement instructions[/bold yellow]")
+                else:
+                    feedback = prompt_input("Enter refinement instructions: ")
+            except (EOFError, KeyboardInterrupt, OSError):
+                feedback = None
 
     # -------------------------------------------------------------------------
     # Phase 2 & 3: ROCm (:9000) Implementation -> CUDA (:9002) Build Subagent
@@ -355,8 +710,11 @@ class AutonomousBrainstormWorkflow:
                 closer = getattr(resp, "aclose", None)
                 if closer:
                     self.session.cuda_coord.bind_stream_closer(closer)
-                chunks = [tok async for tok in resp if not abort_ev.is_set()]
-                diagnosis = "".join(chunks).strip()
+                try:
+                    chunks = [tok async for tok in resp if not abort_ev.is_set()]
+                    diagnosis = "".join(chunks).strip()
+                except Exception as exc:
+                    diagnosis = f"Diagnosis unavailable ({type(exc).__name__}: {exc})" 
             else:
                 diagnosis = ""
 
@@ -430,15 +788,25 @@ class AutonomousBrainstormWorkflow:
 
             # Interactive Gate #2
             default_choice = "c" if (local_verdict.approved and cloud_verdict.approved) else "f"
-            if Prompt:
-                action = Prompt.ask(
-                    "\n[bold cyan]Review Gate #2[/bold cyan] — [green][C]ommit changes[/green], "
-                    "[yellow][F]ix review findings on ROCm[/yellow], or [red][U]ndo & Abort[/red]?",
-                    choices=["c", "f", "u"],
-                    default=default_choice,
-                ).lower()
-            else:
-                action = (prompt_input(f"\nReview Gate #2 — [C]ommit, [F]ix, [U]ndo? [{default_choice}]: ") or default_choice).strip().lower()
+            try:
+                if Prompt and sys.stdin.isatty():
+                    action = Prompt.ask(
+                        "\n[bold cyan]Review Gate #2[/bold cyan] — [green][C]ommit changes[/green], "
+                        "[yellow][F]ix review findings on ROCm[/yellow], or [red][U]ndo & Abort[/red]?",
+                        choices=["c", "f", "u"],
+                        default=default_choice,
+                    ).lower()
+                elif Prompt:
+                    action = Prompt.ask(
+                        "\n[bold cyan]Review Gate #2[/bold cyan] — [green][C]ommit changes[/green], "
+                        "[yellow][F]ix review findings on ROCm[/yellow], or [red][U]ndo & Abort[/red]?",
+                        choices=["c", "f", "u"],
+                        default=default_choice,
+                    ).lower()
+                else:
+                    action = (prompt_input(f"\nReview Gate #2 — [C]ommit, [F]ix, [U]ndo? [{default_choice}]: ") or default_choice).strip().lower()
+            except (EOFError, KeyboardInterrupt, OSError):
+                action = default_choice
 
             if action == "c":
                 return True

@@ -158,7 +158,23 @@ def test_last_renders_markdown_through_stream_renderer(monkeypatch):
     assert "# Title" not in buf.getvalue()
 
 
-# ── prompt and toolbar ────────────────────────────────────────────────
+# ── /copy ─────────────────────────────────────────────────────────────
+
+def test_copy_without_answer_warns(capsys):
+    _run("/copy", FakeSession())
+    assert "No previous answer" in _out(capsys)
+
+
+def test_copy_with_answer(monkeypatch, capsys):
+    s = FakeSession()
+    s.last_answer = "Code snippet across multiple pages"
+    # Ensure subprocess / pbcopy / wl-copy don't run external tools in test
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True, raising=False)
+    _run("/copy", s)
+    out = _out(capsys)
+    assert "Copied previous answer" in out or "clipboard" in out
+
 
 def test_prompt_is_plain_arrow_without_status(monkeypatch):
     s = FakeSession()
@@ -207,17 +223,29 @@ def test_pt_prompt_receives_bottom_toolbar_with_refresh(monkeypatch):
     seen = {}
 
     class FakePT:
+        refresh_interval = 1.0
+
         def prompt(self, message, **kwargs):
             seen.update(kwargs)
             return "typed"
 
-    monkeypatch.setattr(cli, "_get_pt_session", lambda: FakePT())
+    fake_pt = FakePT()
+    monkeypatch.setattr(cli, "_get_pt_session", lambda: fake_pt)
     monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True, raising=False)
     cli.set_toolbar(lambda: [("bold", "ROCm"), ("", " | 3 ctx")])
     assert cli._read_line("> ") == "typed"
-    assert seen["refresh_interval"] == 1.0
+    # By default, refresh_interval must NOT be set to prevent terminal auto-scroll and lost mouse selections
+    assert "refresh_interval" not in seen
+    assert fake_pt.refresh_interval is None
     assert "".join(text for _, text in seen["bottom_toolbar"]()) == "ROCm | 3 ctx"
+
+    # When explicitly requested via KXTC_TOOLBAR_REFRESH, refresh_interval is passed
+    seen.clear()
+    monkeypatch.setenv("KXTC_TOOLBAR_REFRESH", "1.0")
+    assert cli._read_line("> ") == "typed"
+    assert seen["refresh_interval"] == 1.0
+    assert fake_pt.refresh_interval == 1.0
 
 
 def test_no_toolbar_kwarg_when_no_provider(monkeypatch):

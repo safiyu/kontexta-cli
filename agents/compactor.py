@@ -90,7 +90,7 @@ def _query_local_endpoint(
     model_name: str,
     system_instruction: str,
     conversation_log: str,
-    timeout: float = 15.0,
+    timeout: float = 45.0,
 ) -> Optional[str]:
     """
     Queries a local llama-server /v1/chat/completions endpoint.
@@ -122,6 +122,9 @@ def _query_local_endpoint(
     except urllib.error.HTTPError as he:
         # If 400 (e.g. system role not supported or template validation error), fall through to retry
         pass
+    except (urllib.error.URLError, TimeoutError) as te:
+        if "timed out" in str(te).lower() or isinstance(te, TimeoutError):
+            return None
     except Exception:
         pass
 
@@ -199,7 +202,14 @@ class ContextCurator:
             is_exact = False
             sys_len = len(session.build_system_context(tgt, include_history=False))
             hist_len = sum(len(h.get("content", "")) for h in session.history)
-            n_tokens = int((sys_len + hist_len) / 3.6)
+            est_tokens = int((sys_len + hist_len) / 3.6)
+            last_p = getattr(session, "_last_prompt_tokens", None)
+            if last_p and last_p > est_tokens:
+                n_tokens = last_p
+                is_exact = True
+            else:
+                n_tokens = est_tokens
+
             if tgt in ("9000", "9002"):
                 max_ctx = ctx_size_for_port(session.endpoints[tgt]["port"]) or 131072
             else:
@@ -327,7 +337,7 @@ class ContextCurator:
             model_name=model_name,
             system_instruction=system_instruction,
             conversation_log=conversation_log,
-            timeout=15.0,
+            timeout=45.0,
         )
 
     @staticmethod
@@ -360,7 +370,7 @@ class ContextCurator:
             model_name=model_name,
             system_instruction=system_instruction,
             conversation_log=conversation_log,
-            timeout=15.0,
+            timeout=45.0,
         )
 
     @staticmethod
@@ -391,14 +401,14 @@ class ContextCurator:
         cmd = [
             "agy",
             "--model", getattr(session, "cloud_model", DEFAULT_CLOUD_MODEL),
-            "--print-timeout", "20",
+            "--print-timeout", "25s",
             "--print", prompt,
         ]
         if getattr(session, "_dangerously_skip_permissions", True):
             cmd.append("--dangerously-skip-permissions")
 
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=35)
             if proc.returncode == 0 and proc.stdout.strip():
                 out = proc.stdout.strip()
                 # If agy printed extraneous headers or warnings, clean them
@@ -613,10 +623,10 @@ class ContextCurator:
                 }
                 # History grew during synthesis: compacting now would re-synthesize and block the loop, so wait for the next turn
                 still_matches = (len(session.history) - keep) == len(older)
-                if session.continuous_curation and still_matches and len(session.history) >= (keep + 2):
+                if session.continuous_curation and still_matches and len(session.history) >= (keep + 4):
                     removed = cls.compact_history(session, keep_recent=keep, silent=True)
                     if removed > 0 and not session.json_output:
-                        say.step(f"working memory: {removed} older turns distilled via {syn_by}")
+                        say.step(f"working memory: {max(1, removed // 2)} older turn(s) distilled via {syn_by}")
         except asyncio.CancelledError:
             # Preempted by on-demand subagent task
             pass
@@ -647,21 +657,93 @@ class ContextCurator:
         syn, _ = cls.synthesize_working_memory(session, turns, silent=True)
         return syn
 
+    @staticmethod
+    def _is_summary_header(entry: dict) -> bool:
+        content = entry.get("content", "")
+        return "[SYSTEM: Context compacted" in content or "[Working Memory distilled" in content
+
+    @staticmethod
+    def _is_summary_ack(entry: dict) -> bool:
+        content = entry.get("content", "")
+        return "[SYSTEM: Acknowledged" in content and "distilled prior context" in content
+
+    @classmethod
+    def prune_stale_tool_outputs(cls, messages: list[dict[str, Any]], max_chars: int = 1500) -> list[dict[str, Any]]:
+        """Prunes voluminous command/tool output dumps from messages to protect context headroom."""
+        pruned = []
+        for msg in messages:
+            content = str(msg.get("content", ""))
+            if len(content) > max_chars:
+                lines = content.splitlines()
+                if len(lines) > 20:
+                    head = "\n".join(lines[:6])
+                    tail = "\n".join(lines[-8:])
+                    stub = f"{head}\n... [Elided {len(lines) - 14} lines of voluminous output ({len(content)} chars)] ...\n{tail}"
+                else:
+                    head = content[:max_chars // 2]
+                    tail = content[-max_chars // 2:]
+                    stub = f"{head}\n... [Elided {len(content) - max_chars} chars of voluminous output] ...\n{tail}"
+                pruned.append({**msg, "content": stub})
+            else:
+                pruned.append(msg)
+        return pruned
+
     @classmethod
     def compact_history(cls, session: Any, keep_recent: Optional[int] = None, silent: bool = False) -> int:
         """
         Compact conversation history into structured Working Memory using the multi-tier pipeline.
         Preserves keep_recent turns verbatim and eliminates empty/corrupted turns.
         """
-        keep = keep_recent if keep_recent is not None else session._recent_entries
-        if len(session.history) <= keep:
+        if not session.history:
             if not silent:
-                say.warn(f"Only {len(session.history)} turn(s) in history, nothing to compact.")
+                say.warn("No conversation history to compact.")
             return 0
 
-        older = session.history[:-keep] if keep > 0 else session.history
-        recent = session.history[-keep:] if keep > 0 else []
+        # Separate any existing distilled summary pair at the front from the actual conversation turns
+        has_prior_summary = (
+            len(session.history) >= 2
+            and cls._is_summary_header(session.history[0])
+            and cls._is_summary_ack(session.history[1])
+        )
+        prior_summary = session.history[:2] if has_prior_summary else []
+        conv_entries = session.history[2:] if has_prior_summary else list(session.history)
+
+        total_turns = len(conv_entries) // 2
+
+        # Requested keep in entries
+        keep = keep_recent if keep_recent is not None else session._recent_entries
+
+        # When there are no prior summary entries, preserve existing slice behavior for compatibility
+        if not has_prior_summary:
+            if len(session.history) <= keep:
+                if not silent:
+                    say.warn(f"Only {len(session.history) // 2} turn(s) in history, nothing to compact.")
+                return 0
+            older = session.history[:-keep] if keep > 0 else list(session.history)
+            recent = session.history[-keep:] if keep > 0 else []
+            conv_older = older
+            conv_recent = recent
+        else:
+            # Prior summary exists: ensure we actually compact conversation turns
+            if len(conv_entries) == 0:
+                if not silent:
+                    say.warn("Only working memory baseline exists, no conversation turns to compact.")
+                return 0
+            # If keep would retain all conversation entries, reduce keep so we actually compress history
+            if keep >= len(conv_entries):
+                if keep_recent is None and total_turns <= 1:
+                    if not silent:
+                        say.warn(f"Only {total_turns} turn(s) in history, nothing to compact.")
+                    return 0
+                keep = max(0, min(keep, max(2, len(conv_entries) - 2))) if keep_recent is not None else max(0, len(conv_entries) - 2)
+
+            conv_older = conv_entries[:-keep] if keep > 0 else conv_entries
+            conv_recent = conv_entries[-keep:] if keep > 0 else []
+            older = prior_summary + conv_older
+            recent = conv_recent
+
         removed = len(older)
+        conv_removed_turns = max(1, len(conv_older) // 2)
 
         synthesized_text = None
         synthesized_by = None
@@ -678,7 +760,7 @@ class ContextCurator:
         summary_entry = {
             "role": "user",
             "target": recent[0]["target"] if recent else session.active_target,
-            "content": f"[SYSTEM: Context compacted. {removed} prior turn(s) distilled below]\n{summary_content}",
+            "content": f"[SYSTEM: Context compacted. {conv_removed_turns} prior turn(s) distilled below]\n{summary_content}",
         }
         companion_entry = {
             "role": "assistant",
@@ -686,8 +768,9 @@ class ContextCurator:
             "content": "[SYSTEM: Acknowledged. I have the distilled prior context and will continue from here.]",
         }
 
-        # Filter out any corrupted or empty turns to prevent HTTP 400 "no content" errors on subsequent queries
+        # Filter out any corrupted or empty turns and prune bulky outputs from recent turns
         sanitized_recent = [t for t in recent if t.get("content") and t["content"].strip()]
+        sanitized_recent = cls.prune_stale_tool_outputs(sanitized_recent)
 
         session.history = [summary_entry, companion_entry] + sanitized_recent
         session._active_local_agent = None
@@ -695,7 +778,8 @@ class ContextCurator:
 
         if not silent:
             label_by = f" via {synthesized_by}" if synthesized_by else ""
-            say.ok(f"History compacted{label_by}: {removed} old entries moved to working memory, {len(sanitized_recent)} recent kept verbatim.")
+            recent_turns = len(sanitized_recent) // 2
+            say.ok(f"History compacted{label_by}: {conv_removed_turns} old turn(s) ({removed} entries) moved to working memory, {recent_turns} recent kept verbatim.")
 
         return removed
 

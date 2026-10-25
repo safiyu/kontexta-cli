@@ -185,3 +185,74 @@ def test_compaction_sanitizes_empty_turns(session, monkeypatch):
     for entry in session.history:
         assert entry["content"].strip() != ""
 
+
+def test_subsequent_compaction_compacts_conversation_turns(session, monkeypatch):
+    """Ensures repeated compactions do not get stuck just re-compacting the summary entries."""
+    monkeypatch.setattr(ContextCurator, "synthesize_context_cuda_sync", staticmethod(lambda s, t: "SYNTHESIS"))
+    session.history = [
+        {"role": "user", "target": "9000", "content": "turn 1 u"},
+        {"role": "assistant", "target": "9000", "content": "turn 1 a"},
+        {"role": "user", "target": "9000", "content": "turn 2 u"},
+        {"role": "assistant", "target": "9000", "content": "turn 2 a"},
+        {"role": "user", "target": "9000", "content": "turn 3 u"},
+        {"role": "assistant", "target": "9000", "content": "turn 3 a"},
+    ]
+    # First compaction: keeps 2 entries (1 turn verbatim), compacts turns 1 and 2
+    removed1 = ContextCurator.compact_history(session, keep_recent=2, silent=True)
+    assert removed1 == 4
+    assert len(session.history) == 2 + 2  # summary + companion + turn 3
+
+    # Add 2 more turns (turns 4 and 5)
+    session.history.extend([
+        {"role": "user", "target": "9000", "content": "turn 4 u"},
+        {"role": "assistant", "target": "9000", "content": "turn 4 a"},
+        {"role": "user", "target": "9000", "content": "turn 5 u"},
+        {"role": "assistant", "target": "9000", "content": "turn 5 a"},
+    ])
+    # Now session.history has: summary pair + turn 3 + turn 4 + turn 5 (8 entries)
+    # Second compaction: keep recent 2 entries (turn 5). It must compact prior summary + turns 3 & 4!
+    removed2 = ContextCurator.compact_history(session, keep_recent=2, silent=True)
+    assert removed2 == 2 + 4  # prior summary (2) + turns 3 and 4 (4)
+    assert len(session.history) == 2 + 2  # summary + companion + turn 5
+    assert session.history[2]["content"] == "turn 5 u"
+    assert session.history[3]["content"] == "turn 5 a"
+
+
+def test_compaction_prunes_massive_tool_outputs(session, monkeypatch):
+    """Ensures large tool/terminal outputs in preserved recent turns are pruned to save tokens."""
+    monkeypatch.setattr(ContextCurator, "synthesize_context_cuda_sync", staticmethod(lambda s, t: "OK"))
+    huge_output = "Line of grep/cat output\n" * 200  # ~4800 chars
+    session.history = [
+        {"role": "user", "target": "9000", "content": "read big file"},
+        {"role": "assistant", "target": "9000", "content": "old output"},
+        {"role": "user", "target": "9000", "content": "run command"},
+        {"role": "assistant", "target": "9000", "content": huge_output},
+    ]
+    ContextCurator.compact_history(session, keep_recent=2, silent=True)
+    # The recent assistant output should be pruned
+    recent_entry = session.history[-1]
+    assert len(recent_entry["content"]) < len(huge_output)
+    assert "Elided" in recent_entry["content"]
+
+
+def test_cloud_synthesis_duration_flag(session, monkeypatch):
+    """Verifies that agy CLI receives a valid Go duration string for --print-timeout."""
+    captured_cmd = []
+
+    def mock_run(cmd, **kwargs):
+        captured_cmd.extend(cmd)
+        class Res:
+            returncode = 0
+            stdout = "SYNTHESIZED WORKING MEMORY"
+        return Res()
+
+    monkeypatch.setattr("subprocess.run", mock_run)
+    session.has_oauth = True
+    turns = [{"role": "user", "content": "test"}]
+    res = ContextCurator.synthesize_context_cloud_sync(session, turns)
+    assert res == "SYNTHESIZED WORKING MEMORY"
+    assert "--print-timeout" in captured_cmd
+    idx = captured_cmd.index("--print-timeout")
+    timeout_val = captured_cmd[idx + 1]
+    assert timeout_val.endswith("s") and timeout_val[:-1].isdigit()
+
