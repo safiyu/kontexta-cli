@@ -29,6 +29,7 @@ def load_mcp_servers(enable_kontexta: bool = True) -> List[McpStdioServer | McpS
                 timeout_seconds=cfg.get("timeout_seconds") or None,
                 enabled_tools=cfg.get("enabled_tools") or None,
                 disabled_tools=cfg.get("disabled_tools") or None,
+                force_all_tools_eager=bool(cfg.get("force_all_tools_eager", False)),
             )
         elif kind in ("http", "streamable-http"):
             return McpStreamableHttpServer(
@@ -39,6 +40,7 @@ def load_mcp_servers(enable_kontexta: bool = True) -> List[McpStdioServer | McpS
                 sse_read_timeout=cfg.get("sse_read_timeout", 300.0),
                 enabled_tools=cfg.get("enabled_tools") or None,
                 disabled_tools=cfg.get("disabled_tools") or None,
+                force_all_tools_eager=bool(cfg.get("force_all_tools_eager", False)),
             )
         return None
 

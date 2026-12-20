@@ -28,6 +28,10 @@ PREF_DEFAULTS: Dict[str, Any] = {
     "render_markdown": True,
     "theme": "dark",
     "auto_shift": True,
+    "thinking_level": "",
+    "max_output_tokens": 0,
+    "enable_skills": True,
+    "mcp_max_output_bytes": 0,
 }
 
 

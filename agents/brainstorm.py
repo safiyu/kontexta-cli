@@ -273,7 +273,9 @@ class AutonomousBrainstormWorkflow:
                 if not sys.stdin.isatty():
                     try:
                         choice = await self._prompt_spec_skip()
-                    except (EOFError, KeyboardInterrupt, OSError):
+                    except KeyboardInterrupt:
+                        choice = "c"
+                    except (EOFError, OSError):
                         choice = "s"
                 else:
                     try:
@@ -282,6 +284,7 @@ class AutonomousBrainstormWorkflow:
                         choice = "c"
 
                 if choice == "c":
+                    self.session.last_interrupted_brainstorm_id = self.brainstorm_id
                     if console:
                         console.print("[yellow]○ Brainstorm cancelled by user.[/yellow]")
                     else:
@@ -554,7 +557,9 @@ class AutonomousBrainstormWorkflow:
                     ).lower()
                 else:
                     choice = (prompt_input("\nSpec Gate #1 — [A]pprove, [R]efine, [S]kip spec, [C]ancel? [a/r/s/c] (default: a): ") or "a").strip().lower()
-            except (EOFError, KeyboardInterrupt, OSError):
+            except KeyboardInterrupt:
+                choice = "c"
+            except (EOFError, OSError):
                 choice = "a"
 
             if choice == "a":
@@ -575,6 +580,7 @@ class AutonomousBrainstormWorkflow:
                     ),
                 )
             if choice == "c":
+                self.session.last_interrupted_brainstorm_id = self.brainstorm_id
                 return None
             try:
                 if Prompt and sys.stdin.isatty():
@@ -583,7 +589,10 @@ class AutonomousBrainstormWorkflow:
                     feedback = Prompt.ask("[bold yellow]Enter refinement instructions[/bold yellow]")
                 else:
                     feedback = prompt_input("Enter refinement instructions: ")
-            except (EOFError, KeyboardInterrupt, OSError):
+            except KeyboardInterrupt:
+                self.session.last_interrupted_brainstorm_id = self.brainstorm_id
+                return None
+            except (EOFError, OSError):
                 feedback = None
 
     # -------------------------------------------------------------------------
@@ -678,8 +687,17 @@ class AutonomousBrainstormWorkflow:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 cwd=str(repo_root),
+                start_new_session=(os.name == "posix"),
             )
-            stdout_bytes, _ = await proc.communicate()
+            try:
+                stdout_bytes, _ = await proc.communicate()
+            except asyncio.CancelledError:
+                self.session.last_interrupted_brainstorm_id = self.brainstorm_id
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                raise
             output = stdout_bytes.decode("utf-8", errors="replace").strip()
             tail = "\n".join(output.splitlines()[-45:])
             exit_code = proc.returncode or 0
@@ -805,7 +823,10 @@ class AutonomousBrainstormWorkflow:
                     ).lower()
                 else:
                     action = (prompt_input(f"\nReview Gate #2 — [C]ommit, [F]ix, [U]ndo? [{default_choice}]: ") or default_choice).strip().lower()
-            except (EOFError, KeyboardInterrupt, OSError):
+            except KeyboardInterrupt as exc:
+                self.session.last_interrupted_brainstorm_id = self.brainstorm_id
+                raise asyncio.CancelledError("Review gate interrupted by user") from exc
+            except (EOFError, OSError):
                 action = default_choice
 
             if action == "c":
@@ -1024,7 +1045,8 @@ class AutonomousBrainstormWorkflow:
                         status.stop()
 
                 if cancel_ev.is_set():
-                    return None
+                    self.session.last_interrupted_brainstorm_id = self.brainstorm_id
+                    raise asyncio.CancelledError("Brainstorm stream interrupted by user")
 
                 full_text = "".join(buf).strip()
                 if full_text:
@@ -1038,7 +1060,23 @@ class AutonomousBrainstormWorkflow:
                     return full_text
                 else:
                     raise RuntimeError(f"Target '{cur_target}' produced empty response.")
+            except asyncio.CancelledError:
+                self.session.last_interrupted_brainstorm_id = self.brainstorm_id
+                raise
             except Exception as e:
+                is_canc = False
+                if cancel_ev.is_set():
+                    is_canc = True
+                elif hasattr(self.session, "_is_cancelled_error"):
+                    try:
+                        res = self.session._is_cancelled_error(e)
+                        if res is True:
+                            is_canc = True
+                    except Exception:
+                        pass
+                if is_canc:
+                    self.session.last_interrupted_brainstorm_id = self.brainstorm_id
+                    raise asyncio.CancelledError("Brainstorm stream interrupted by user") from e
                 if idx < len(targets_to_try) - 1:
                     next_target = targets_to_try[idx + 1]
                     msg = f"Target '{cur_target}' unavailable ({type(e).__name__}: {e}). Falling back to '{next_target}'..."

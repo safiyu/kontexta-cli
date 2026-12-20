@@ -4,9 +4,11 @@ Pure stdlib on purpose: it must run before the Antigravity SDK is installed.
 """
 from __future__ import annotations
 
+import importlib.metadata
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,7 +19,7 @@ from typing import Callable, Optional
 
 from . import config
 
-ANTIGRAVITY_REQUIREMENT = "google-antigravity>=0.1.21,<0.2"
+ANTIGRAVITY_REQUIREMENT = "google-antigravity>=0.1.24,<0.2"
 KONTEXTA_NPM_PACKAGE = "kontexta-mcp"
 LLAMASHIFT_REPO = os.environ.get("KXTC_LLAMASHIFT_REPO", "https://github.com/safiyu/llamashift.git")
 # pip spec for LlamaShift; set KXTC_LLAMASHIFT_PIP=llamashift once it is published on PyPI
@@ -63,12 +65,102 @@ def _llamashift_dir() -> str:
 
 # ── checks ────────────────────────────────────────────────────────────
 
+def _parse_version_tuple(ver: str) -> Optional[tuple[tuple[int, ...], int, int]]:
+    """Parses numeric version plus optional pre-release marker: (release_nums, is_final, pre_num)."""
+    m = re.match(r"^\s*(\d+(?:\.\d+)*)(?:[-.]?(a|alpha|b|beta|rc|dev)\.?(\d*))?", ver or "", re.IGNORECASE)
+    if not m:
+        return None
+    nums = tuple(int(p) for p in m.group(1).split("."))
+    pre_tag = (m.group(2) or "").lower()
+    if not pre_tag:
+        return (nums, 1, 0)
+    pre_num = int(m.group(3)) if m.group(3) else 0
+    return (nums, 0, pre_num)
+
+
+def _version_satisfies(installed: str, req: str) -> tuple[bool, str]:
+    """Pure-stdlib checker for comma-separated >=, >, <=, <, ==, !=, ~= numeric version bounds."""
+    inst = _parse_version_tuple(installed)
+    if inst is None:
+        return False, f"unparseable version '{installed}'"
+    m = re.match(r"^[A-Za-z0-9_.\-]+(.*)$", (req or "").strip())
+    spec_str = (m.group(1) if m else "").strip()
+    if not spec_str:
+        return True, ""
+    inst_nums, inst_final, inst_pre = inst
+    for part in spec_str.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        pm = re.match(r"^(>=|<=|==|!=|~=|>|<)\s*(\d+(?:\.\d+)*)(?:[-.]?(a|alpha|b|beta|rc|dev)\.?(\d*))?", part, re.IGNORECASE)
+        if not pm:
+            return False, f"unsupported specifier '{part}'"
+        op = pm.group(1)
+        bound_nums = tuple(int(p) for p in pm.group(2).split("."))
+        bound_final = 0 if pm.group(3) else 1
+        bound_pre = int(pm.group(4)) if pm.group(4) else 0
+        length = max(len(inst_nums), len(bound_nums))
+        a = (inst_nums + (0,) * (length - len(inst_nums)), inst_final, inst_pre)
+        b = (bound_nums + (0,) * (length - len(bound_nums)), bound_final, bound_pre)
+        if op == "~=":
+            prefix = bound_nums[:-1] if len(bound_nums) > 1 else bound_nums
+            upper_nums = prefix[:-1] + (prefix[-1] + 1,) + (0,) * (length - len(prefix))
+            ok = (a >= b) and (a < (upper_nums, 0, 0))
+        else:
+            ok = (
+                (op == ">=" and a >= b)
+                or (op == "<=" and a <= b)
+                or (op == "==" and a == b)
+                or (op == "!=" and a != b)
+                or (op == ">" and a > b)
+                or (op == "<" and a < b)
+            )
+        if not ok:
+            return False, f"fails {part}"
+    return True, ""
+
+
 def check_antigravity() -> tuple[bool, str]:
     try:
         found = importlib.util.find_spec("google.antigravity") is not None
     except (ImportError, ValueError):
         found = False
-    return found, "google.antigravity importable" if found else "python package google-antigravity not installed"
+    if not found:
+        return False, "python package google-antigravity not installed"
+    ver: Optional[str] = None
+    try:
+        ver = importlib.metadata.version("google-antigravity")
+    except Exception:
+        ver = None
+    if ver:
+        ok, _ = _version_satisfies(ver, ANTIGRAVITY_REQUIREMENT)
+        if not ok:
+            return False, f"google-antigravity {ver} installed; requires {ANTIGRAVITY_REQUIREMENT}"
+        return True, f"google-antigravity {ver}"
+    return True, "google.antigravity importable"
+
+
+def check_cloud_auth() -> tuple[bool, str]:
+    has_key = bool(os.environ.get("GEMINI_API_KEY"))
+    oauth_path = config.OAUTH_TOKEN_PATH
+    has_oauth = os.path.isfile(oauth_path) and os.path.getsize(oauth_path) > 0
+    if has_key and has_oauth:
+        return True, f"GEMINI_API_KEY set + OAuth token ({oauth_path})"
+    if has_key:
+        return True, "GEMINI_API_KEY set"
+    if has_oauth:
+        return True, f"OAuth token ({oauth_path})"
+    return False, "neither GEMINI_API_KEY nor Antigravity OAuth token found"
+
+
+def check_gpu_endpoints() -> list[tuple[str, bool, str]]:
+    results: list[tuple[str, bool, str]] = []
+    for label, url in (("rocm", config.ROCM_BASE_URL), ("cuda", config.CUDA_BASE_URL)):
+        base = url.rstrip("/")
+        health = base[:-3] + "/health" if base.endswith("/v1") else base + "/health"
+        ok = _reachable(health, timeout=0.4)
+        results.append((label, ok, f"{'online' if ok else 'offline'} ({url})"))
+    return results
 
 
 def check_kontexta() -> tuple[bool, str]:
@@ -173,6 +265,11 @@ def doctor(out: Callable = print) -> int:
         if not ok:
             out(f"       fix: {dep.manual}")
             missing_required += 1 if dep.required else 0
+    out("\nDiagnostics:")
+    auth_ok, auth_detail = check_cloud_auth()
+    out(f"[{'OK  ' if auth_ok else 'info'}] {'cloud_auth':<11} {auth_detail}")
+    for label, ok, detail in check_gpu_endpoints():
+        out(f"[{'OK  ' if ok else 'info'}] {label:<11} {detail}")
     return 1 if missing_required else 0
 
 

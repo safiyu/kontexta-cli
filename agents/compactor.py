@@ -54,7 +54,10 @@ def _parse_completion_response(data: dict) -> Optional[str]:
                 inside_think = text.split("<think>", 1)[1].split("</think>", 1)[0].strip()
                 if inside_think:
                     text = inside_think
-    elif reasoning and isinstance(reasoning, str) and reasoning.strip():
+        elif "<think>" in text:
+            before_think, after_tag = text.split("<think>", 1)
+            text = (before_think.strip() or after_tag.strip())
+    if not text.strip() and reasoning and isinstance(reasoning, str) and reasoning.strip():
         text = reasoning.strip()
 
     return text.strip() if text.strip() else None
@@ -90,25 +93,27 @@ def _query_local_endpoint(
     model_name: str,
     system_instruction: str,
     conversation_log: str,
-    timeout: float = 45.0,
+    timeout: float = 90.0,
 ) -> Optional[str]:
     """
     Queries a local llama-server /v1/chat/completions endpoint.
-    Attempts standard system+user messages first; if HTTP 400 or empty content occurs
+    Attempts standard system+user messages first (with thinking disabled to prevent
+    exhausting max_tokens inside <think>); if HTTP 400 or empty content occurs
     (frequent in small models / specific chat templates), automatically retries with a
     single user prompt combining instruction and log.
     """
     headers = {"Content-Type": "application/json"}
 
-    # Attempt 1: Standard system + user role messages
+    # Attempt 1: Standard system + user role messages with thinking disabled
     payload1 = {
         "model": model_name,
         "messages": [
             {"role": "system", "content": system_instruction},
             {"role": "user", "content": f"Synthesize this session history:\n\n{conversation_log}"},
         ],
-        "max_tokens": 1024,
+        "max_tokens": 2048,
         "temperature": 0.2,
+        "chat_template_kwargs": {"enable_thinking": False},
     }
 
     try:
@@ -122,8 +127,14 @@ def _query_local_endpoint(
     except urllib.error.HTTPError as he:
         # If 400 (e.g. system role not supported or template validation error), fall through to retry
         pass
-    except (urllib.error.URLError, TimeoutError) as te:
-        if "timed out" in str(te).lower() or isinstance(te, TimeoutError):
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as te:
+        err_low = str(te).lower()
+        if (
+            isinstance(te, (TimeoutError, ConnectionRefusedError))
+            or "timed out" in err_low
+            or "connection refused" in err_low
+            or "errno 111" in err_low
+        ):
             return None
     except Exception:
         pass
@@ -134,8 +145,9 @@ def _query_local_endpoint(
         "messages": [
             {"role": "user", "content": f"{system_instruction}\n\nSession History To Synthesize:\n{conversation_log}"},
         ],
-        "max_tokens": 1024,
+        "max_tokens": 2048,
         "temperature": 0.2,
+        "chat_template_kwargs": {"enable_thinking": False},
     }
 
     try:
@@ -332,13 +344,29 @@ class ContextCurator:
         )
 
         model_name = ep9002.get("filename") or COMPACTOR_MODEL_FILE
-        return _query_local_endpoint(
+        res = _query_local_endpoint(
             f"{CUDA_BASE_URL}/chat/completions",
             model_name=model_name,
             system_instruction=system_instruction,
             conversation_log=conversation_log,
-            timeout=45.0,
+            timeout=90.0,
         )
+        if res is None and not _SKIP_CUDA_WAKE.get():
+            # Cached endpoint status may have been stale ("online" while :9002 stopped)
+            woke = wake_compactor(PORT_CUDA)
+            _note_wake_warnings(woke["warnings"])
+            if woke["ok"]:
+                session.refresh_endpoints()
+                ep9002 = session.endpoints.get("9002", {})
+                model_name = ep9002.get("filename") or COMPACTOR_MODEL_FILE
+                res = _query_local_endpoint(
+                    f"{CUDA_BASE_URL}/chat/completions",
+                    model_name=model_name,
+                    system_instruction=system_instruction,
+                    conversation_log=conversation_log,
+                    timeout=90.0,
+                )
+        return res
 
     @staticmethod
     def synthesize_context_rocm_sync(session: Any, turns: List[Dict[str, str]]) -> Optional[str]:
@@ -370,7 +398,7 @@ class ContextCurator:
             model_name=model_name,
             system_instruction=system_instruction,
             conversation_log=conversation_log,
-            timeout=45.0,
+            timeout=90.0,
         )
 
     @staticmethod
@@ -600,7 +628,7 @@ class ContextCurator:
 
     @classmethod
     async def async_synthesize_cuda(cls, session: Any):
-        """Background coroutine that pre-computes Working Memory synthesis only when idle."""
+        """Background coroutine that pre-computes Working Memory synthesis on CUDA:9002 only when idle."""
         if not CudaCoordinator.start_compaction(asyncio.current_task()):
             return
         try:
@@ -611,10 +639,12 @@ class ContextCurator:
             await cls._wake_cuda_async(session)
             skip_token = _SKIP_CUDA_WAKE.set(True)
             try:
-                syn, syn_by = await asyncio.to_thread(cls.synthesize_working_memory, session, older, True)
+                syn = await asyncio.to_thread(cls.synthesize_context_cuda_sync, session, older)
+                syn_by = "NVIDIA RTX 4060 (:9002)" if (syn and syn.strip()) else ""
             finally:
                 _SKIP_CUDA_WAKE.reset(skip_token)
-            if syn:
+            if syn and syn.strip():
+                syn = syn.strip()
                 session._cached_curated_memory = {
                     "summary": syn,
                     "synthesized_by": syn_by,

@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import pytest
 
@@ -113,6 +114,9 @@ def test_completion_parser_handles_reasoning_and_thinking_tags():
 
     # Content where thinking consumed everything (no post-think)
     assert _parse_completion_response({"choices": [{"message": {"content": "<think>Thinking summary extracted</think>"}}]}) == "Thinking summary extracted"
+
+    # Unclosed <think> tag (thinking was in flight or truncated)
+    assert _parse_completion_response({"choices": [{"message": {"content": "<think>Incomplete thinking that did not close"}}]}) == "Incomplete thinking that did not close"
 
     # Fully empty response returns None
     assert _parse_completion_response({"choices": [{"message": {"content": "   ", "reasoning_content": ""}}]}) is None
@@ -255,4 +259,52 @@ def test_cloud_synthesis_duration_flag(session, monkeypatch):
     idx = captured_cmd.index("--print-timeout")
     timeout_val = captured_cmd[idx + 1]
     assert timeout_val.endswith("s") and timeout_val[:-1].isdigit()
+
+
+def test_query_local_endpoint_passes_enable_thinking_false_and_max_tokens(monkeypatch):
+    """Verifies that _query_local_endpoint sets enable_thinking: False and max_tokens=2048."""
+    import urllib.request
+    from kontexta_cli.agents import compactor
+    from kontexta_cli.agents.compactor import _query_local_endpoint
+
+    posted_json = []
+
+    class MockResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def read(self):
+            return json.dumps({"choices": [{"message": {"content": "Compact summary"}}]}).encode("utf-8")
+
+    def mock_urlopen(req, timeout=None):
+        posted_json.append(json.loads(req.data.decode("utf-8")))
+        return MockResp()
+
+    monkeypatch.setattr(compactor.urllib.request, "urlopen", mock_urlopen)
+    res = _query_local_endpoint("http://127.0.0.1:9002/v1", "granite", "sys", "log")
+    assert res == "Compact summary"
+    assert len(posted_json) == 1
+    payload = posted_json[0]
+    assert payload["max_tokens"] == 2048
+    assert payload.get("chat_template_kwargs") == {"enable_thinking": False}
+
+
+def test_query_local_endpoint_fails_fast_on_connection_refused(monkeypatch):
+    """Verifies that connection refused fails immediately without wasting a retry."""
+    import urllib.error
+    from kontexta_cli.agents.compactor import _query_local_endpoint
+
+    post_attempts = 0
+
+    def mock_urlopen(req, timeout=None):
+        nonlocal post_attempts
+        post_attempts += 1
+        raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    monkeypatch.setattr(compactor.urllib.request, "urlopen", mock_urlopen)
+    res = _query_local_endpoint("http://127.0.0.1:9002/v1", "granite", "sys", "log")
+    assert res is None
+    assert post_attempts == 1
+
 

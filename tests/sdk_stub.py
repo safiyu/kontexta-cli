@@ -3,7 +3,7 @@
 import sys
 import types as pytypes
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Optional
 
 
 @dataclass
@@ -16,6 +16,8 @@ class HookResult:
 class ToolCall:
     name: str = ""
     args: dict = field(default_factory=dict)
+    id: Optional[str] = None
+    canonical_path: Optional[str] = None
 
 
 @dataclass
@@ -23,6 +25,35 @@ class ToolResult:
     result: Any = None
     error: Any = None
     call: Any = None
+    id: Optional[str] = None
+    name: str = ""
+
+
+class AntigravityConnectionError(RuntimeError):
+    pass
+
+
+class AntigravityExecutionError(RuntimeError):
+    pass
+
+
+class AntigravityCancelledError(RuntimeError):
+    pass
+
+
+class AntigravityValidationError(ValueError):
+    pass
+
+
+class ThinkingLevel:
+    MINIMAL = "minimal"
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    EXTRA_HIGH = "xhigh"
+
+    def __new__(cls, value: str):
+        return value
 
 
 class McpStdioServer:
@@ -51,6 +82,10 @@ class Agent:
         return False
 
 
+def _from_file(path, description=None):
+    return _Cfg(path=str(path), description=description)
+
+
 def install():
     if "google.antigravity" in sys.modules and getattr(sys.modules["google.antigravity"], "_is_stub", False):
         return
@@ -61,6 +96,24 @@ def install():
     types_mod = pytypes.ModuleType("google.antigravity.types")
     types_mod.HookResult, types_mod.ToolCall, types_mod.ToolResult = HookResult, ToolCall, ToolResult
     types_mod.McpStdioServer, types_mod.McpStreamableHttpServer = McpStdioServer, McpStreamableHttpServer
+    types_mod.AntigravityConnectionError = AntigravityConnectionError
+    types_mod.AntigravityExecutionError = AntigravityExecutionError
+    types_mod.AntigravityCancelledError = AntigravityCancelledError
+    types_mod.AntigravityValidationError = AntigravityValidationError
+    types_mod.CompactionConfig = _Cfg
+    types_mod.ToolOutputTruncationConfig = _Cfg
+    types_mod.UsageMetadata = _Cfg
+    types_mod.CustomSystemInstructions = _Cfg
+    types_mod.TemplatedSystemInstructions = _Cfg
+    types_mod.SystemInstructionSection = _Cfg
+    types_mod.InlineSkill = _Cfg
+
+    models_mod = pytypes.ModuleType("google.antigravity.models")
+    models_mod.ModelTarget = _Cfg
+    models_mod.GeminiAPIEndpoint = _Cfg
+    models_mod.GeminiModelOptions = _Cfg
+    models_mod.ThinkingLevel = ThinkingLevel
+    models_mod.DEFAULT_MODEL = "gemini-4-hydrogen"
 
     hooks_mod = pytypes.ModuleType("google.antigravity.hooks")
     hooks_mod.pre_tool_call_decide = lambda f: f
@@ -72,13 +125,21 @@ def install():
     )
     hooks_mod.policy = policy_mod
 
-    types_mod.CompactionConfig = _Cfg
-    types_mod.UsageMetadata = _Cfg
     ag.Agent, ag.LocalAgentConfig, ag.LocalOpenAIAgentConfig, ag.CapabilitiesConfig, ag.CompactionConfig = Agent, _Cfg, _Cfg, _Cfg, _Cfg
-    ag.types, ag.hooks = types_mod, hooks_mod
+    ag.CustomSystemInstructions = _Cfg
+    ag.TemplatedSystemInstructions = _Cfg
+    ag.SystemInstructionSection = _Cfg
+    ag.InlineSkill = _Cfg
+    ag.ModelTarget = _Cfg
+    ag.GeminiAPIEndpoint = _Cfg
+    ag.GeminiModelOptions = _Cfg
+    ag.ThinkingLevel = ThinkingLevel
+    ag.from_file = _from_file
+    ag.types, ag.hooks, ag.models = types_mod, hooks_mod, models_mod
     sys.modules.update({
         "google": google,
         "google.antigravity": ag,
         "google.antigravity.types": types_mod,
         "google.antigravity.hooks": hooks_mod,
+        "google.antigravity.models": models_mod,
     })

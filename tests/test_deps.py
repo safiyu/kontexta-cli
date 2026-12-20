@@ -186,3 +186,35 @@ def test_kontexta_found_via_npm_bin(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "PROJECTS_DIR", str(tmp_path / "none"))
     monkeypatch.setattr(config.shutil, "which", lambda n: str(link) if n == "kxta" else None)
     assert config.find_kontexta_mcp_path() == str(real.resolve())
+
+
+def test_check_antigravity_enforces_min_version(monkeypatch):
+    monkeypatch.setattr(deps.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(deps.importlib.metadata, "version", lambda pkg: "0.1.21")
+    ok, detail = deps.check_antigravity()
+    assert ok is False and "0.1.21" in detail and ">=0.1.24" in detail
+
+    # Pre-release must sort strictly below the final release
+    monkeypatch.setattr(deps.importlib.metadata, "version", lambda pkg: "0.1.24rc1")
+    ok, detail = deps.check_antigravity()
+    assert ok is False and "0.1.24rc1" in detail
+
+    monkeypatch.setattr(deps.importlib.metadata, "version", lambda pkg: "0.1.24")
+    ok, detail = deps.check_antigravity()
+    assert ok is True and "0.1.24" in detail
+
+
+def test_check_cloud_auth(monkeypatch, tmp_path):
+    tok = tmp_path / "oauth-token"
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(config, "OAUTH_TOKEN_PATH", str(tok))
+    ok, detail = deps.check_cloud_auth()
+    assert ok is False and "neither" in detail
+
+    tok.write_text("tok")
+    ok, detail = deps.check_cloud_auth()
+    assert ok is True and "OAuth" in detail
+
+    monkeypatch.setenv("GEMINI_API_KEY", "abc")
+    ok, detail = deps.check_cloud_auth()
+    assert ok is True and "GEMINI_API_KEY" in detail and "OAuth" in detail

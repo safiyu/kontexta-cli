@@ -272,6 +272,15 @@ class SingleLineThoughtTicker:
         """Feed a chunk from native `response.thoughts`."""
         if not self.enabled or not delta:
             return
+        # Ensure any active Rich status spinner is stopped so it doesn't fight over stdout
+        if not self._visible:
+            try:
+                global _active_status
+                if _active_status is not None:
+                    _active_status.stop()
+                    _active_status = None
+            except Exception:
+                pass
         # Collapse newlines and multiple spaces into a clean single-line stream
         clean = re.sub(r"\s+", " ", delta)
         self._buf = (self._buf + clean)[-240:]
@@ -348,9 +357,9 @@ class SingleLineThoughtTicker:
         self._last_render = now
         self._tick += 1
 
-        cols = shutil.get_terminal_size((100, 24)).columns
+        cols = max(20, (console.width if (console and hasattr(console, "width") and console.width) else shutil.get_terminal_size((80, 24)).columns))
         prefix = f"  {self._spinners[self._tick % len(self._spinners)]} thinking: "
-        max_len = max(20, cols - len(prefix) - 4)
+        max_len = max(10, cols - len(prefix) - 4)
 
         snippet = self._buf.strip()
         if not snippet:

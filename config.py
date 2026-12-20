@@ -245,8 +245,10 @@ CUDA_BASE_URL = _env("CUDA_BASE_URL", service_url(PORT_CUDA, "/v1"))
 ROCM_BASE_URL = _env("ROCM_BASE_URL", service_url(PORT_ROCM, "/v1"))
 LAYA_BASE_URL = _env("LAYA_BASE_URL", service_url(PORT_LAYA))
 
-DEFAULT_CLOUD_MODEL = _env("CLOUD_MODEL", "gemini-3.8-flash-high")
+DEFAULT_CLOUD_MODEL = _env("CLOUD_MODEL", "gemini-4-hydrogen-high")
 DEFAULT_CLOUD_IDLE_TIMEOUT = 1200  # seconds (20 min); set to 0 to disable idle timeout
+DEFAULT_MCP_MAX_OUTPUT_BYTES_ROCM = int(_env("MCP_MAX_OUTPUT_BYTES_ROCM", "131072"))
+DEFAULT_MCP_MAX_OUTPUT_BYTES_CUDA = int(_env("MCP_MAX_OUTPUT_BYTES_CUDA", "65536"))
 DEFAULT_LAYA_ENDPOINT = _env("LAYA_ENDPOINT", service_url(PORT_LAYA, "/v1/systemone"))
 DEFAULT_LLAMASHIFT_URL = _env("LLAMASHIFT_URL", service_url(PORT_LLAMASHIFT))
 

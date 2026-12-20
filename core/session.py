@@ -4,6 +4,7 @@ import os
 import re
 import sys
 import json
+import logging
 import subprocess
 import time
 import shutil
@@ -19,77 +20,26 @@ from typing import Optional, List, Dict, Any, Callable, Literal
 TargetBackend = Literal["9000", "9002", "cloud", "rocm", "cuda", "auto"]
 
 
-@dataclass(slots=True)
-class ContextZoneTelemetry:
-    target: str
-    model_id: str
-    n_ctx_max: int                    # Hardware slot max context (e.g., 32768 on :9000, 16384 on :9002)
-    kv_cached_tokens: int             # Actual n_past tokens held in llama-server KV slot 0
-
-    # Zone 1: Static System Prefix (100% KV-cached)
-    instructions_tokens: int          # GEMINI.md / antigravity.md / AGENTS.md
-    repomap_tokens: int               # <1.5ms AST symbol outline
-    mcp_schema_tokens: int            # Kontexta (kxta) + tool declarations
-
-    # Zone 2: Append-Only Frozen Epochs (KV-cached prefix)
-    frozen_epoch_count: int
-    frozen_epoch_tokens: int
-
-    # Zone 3: Sliding Active Window
-    pruned_turn_tokens: int           # Tier-0 pruned tool outputs (Turns N-5 .. N-3)
-    verbatim_turn_tokens: int         # Unpruned recent turns (Turns N-2 .. N)
-    tier0_saved_tokens: int           # Tokens saved by Tier-0 deterministic pruning
-
-    # Compactor trigger watermark (e.g., 75% of n_ctx_max)
-    compaction_watermark_ratio: float = 0.75
-
-    @property
-    def zone1_tokens(self) -> int:
-        return self.instructions_tokens + self.repomap_tokens + self.mcp_schema_tokens
-
-    @property
-    def zone2_tokens(self) -> int:
-        return self.frozen_epoch_tokens
-
-    @property
-    def zone3_tokens(self) -> int:
-        return self.pruned_turn_tokens + self.verbatim_turn_tokens
-
-    @property
-    def total_used_tokens(self) -> int:
-        return self.zone1_tokens + self.zone2_tokens + self.zone3_tokens
-
-    @property
-    def headroom_tokens(self) -> int:
-        return max(0, self.n_ctx_max - self.total_used_tokens)
-
-    @property
-    def utilization_pct(self) -> float:
-        return (self.total_used_tokens / self.n_ctx_max * 100.0) if self.n_ctx_max else 0.0
-
-    @property
-    def kv_prefix_hit_pct(self) -> float:
-        if self.total_used_tokens == 0:
-            return 100.0
-        cached = min(self.kv_cached_tokens, self.total_used_tokens)
-        return (cached / self.total_used_tokens) * 100.0
-
-
-@dataclass
-class TurnReceipt:
-    target: str
-    model_id: str
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    thinking_tokens: int = 0
-    ttft_ms: float = 0.0
-    elapsed_s: float = 0.0
-    files_changed: int = 0
-    commands_run: int = 0
-
-    @property
-    def tok_per_sec(self) -> float:
-        return self.completion_tokens / self.elapsed_s if self.elapsed_s > 0 else 0.0
+from .stats import (
+    ContextZoneTelemetry,
+    TurnReceipt,
+    _short_count,
+    record_stats as _record_stats_impl,
+    print_stats as _print_stats_impl,
+)
+from .cloud import (
+    OAuthCloudResponse,
+    OAuthCloudAgent,
+    build_cloud_model_target,
+    chat_cloud_oauth_impl,
+)
+from .tool_hooks import (
+    _HarnessNoiseFilter,
+    _install_harness_sigint_isolation,
+    pop_pending_tool as _pop_pending_tool_impl,
+    build_tool_hooks as _build_tool_hooks_impl,
+)
+from . import routing as _routing_mod
 
 # Prevent deepcopy/pickle crashes when asyncio Tasks or sessions are referenced during config copying
 try:
@@ -109,6 +59,9 @@ from google.antigravity import (
 from google.antigravity.hooks import policy
 from google.antigravity.types import McpStdioServer, McpStreamableHttpServer
 
+
+_install_harness_sigint_isolation()
+
 from ..config import (
     CUDA_BASE_URL,
     ROCM_BASE_URL,
@@ -117,6 +70,8 @@ from ..config import (
     DEFAULT_ENDPOINTS,
     DEFAULT_CLOUD_MODEL,
     DEFAULT_CLOUD_IDLE_TIMEOUT,
+    DEFAULT_MCP_MAX_OUTPUT_BYTES_ROCM,
+    DEFAULT_MCP_MAX_OUTPUT_BYTES_CUDA,
     DEFAULT_LAYA_ENDPOINT,
     FAST_GIT_MODEL,
     DENSE_CODE_MODEL,
@@ -151,7 +106,14 @@ from .prefs import PREF_DEFAULTS, load_prefs, save_prefs
 from ..agents.subagent import SubagentManager, SubagentTask
 from ..context.repomap import RepoMap
 from ..context.instructions import ProjectInstructions
+from ..context.skills import SkillsManager
 from ..context.hooks_loader import ExternalHooksManager
+from .attachments import (
+    extract_media_attachments,
+    build_multimodal_payload,
+    load_media_payload,
+    format_media_fallback_text,
+)
 from .sudo_manager import SudoManager
 
 
@@ -180,92 +142,6 @@ def _pt_style(ansi: str, bold: bool = False) -> str:
     if bold or (ansi and re.search(r"\[(?:\d+;)*1(?:;\d+)*m", ansi)):
         parts.append("bold")
     return " ".join(parts)
-
-
-def _short_count(n: float) -> str:
-    n = int(n)
-    if n >= 1_000_000:
-        return f"{n / 1_000_000:.1f}M".replace(".0M", "M")
-    if n >= 100_000:
-        return f"{n / 1000:.0f}k"
-    if n >= 1000:
-        return f"{n / 1000:.1f}k".replace(".0k", "k")
-    return str(n)
-
-
-class OAuthCloudResponse:
-    """Async stream wrapper for Google OAuth Cloud responses."""
-    def __init__(self, text: str = "", queue: Optional[asyncio.Queue] = None, task: Optional[asyncio.Task] = None):
-        self._text = text
-        self._queue = queue
-        self._task = task
-
-    async def _empty_stream(self):
-        if False:
-            yield ""
-
-    @property
-    def thoughts(self):
-        return self._empty_stream()
-
-    @property
-    def tool_calls(self):
-        return self._empty_stream()
-
-    async def cancel(self):
-        if self._task and not self._task.done():
-            self._task.cancel()
-
-    def __aiter__(self):
-        async def _gen():
-            if self._queue is not None:
-                while True:
-                    tok = await self._queue.get()
-                    if tok is None:
-                        if self._task and not self._task.cancelled() and self._task.exception() is not None:
-                            raise self._task.exception()
-                        break
-                    yield tok
-            else:
-                words = self._text.split(" ")
-                for i, w in enumerate(words):
-                    chunk = w + (" " if i < len(words) - 1 else "")
-                    yield chunk
-                    await asyncio.sleep(0.002)
-        return _gen()
-
-
-class OAuthCloudAgent:
-    """Agent implementation routing turns through the existing Google OAuth session via agy CLI."""
-    def __init__(self, session):
-        self.session = session
-        self._conversation = None
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        pass
-
-    async def chat(self, prompt: str):
-        queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
-
-        async def _run():
-            try:
-                def _cb(tok: str):
-                    queue.put_nowait(tok)
-                await self.session.chat_cloud_oauth(prompt, with_project_context=False, on_token=_cb, quiet=False)
-            finally:
-                queue.put_nowait(None)
-
-        task = asyncio.create_task(_run())
-        return OAuthCloudResponse(queue=queue, task=task)
-
-    async def send_message_stream(self, prompt: str):
-        text = await self.session.chat_cloud_oauth(prompt, with_project_context=False, quiet=True)
-        async def _stream():
-            yield text
-        return _stream()
 
 
 class MultiGpuHybridSession:
@@ -306,11 +182,21 @@ class MultiGpuHybridSession:
         self.kontexta_sync: bool = True
         self.enable_hooks: bool = True
         self.render_markdown: bool = True
+        self.thinking_level: str = ""
+        self.max_output_tokens: int = 0
+        self.enable_skills: bool = True
+        self.mcp_max_output_bytes: int = 0
+        self.pending_attachments: List[str] = []
+        self.active_session_name: Optional[str] = None
         try:
             self.cloud_idle_timeout: int = int(os.environ.get("KXTC_CLOUD_IDLE_TIMEOUT", DEFAULT_CLOUD_IDLE_TIMEOUT))
         except (ValueError, TypeError):
             self.cloud_idle_timeout = DEFAULT_CLOUD_IDLE_TIMEOUT
         self.last_answer: str = ""
+        self.last_interrupted_prompt: Optional[str] = None
+        self.last_interrupted_target: Optional[str] = None
+        self.last_interrupted_brainstorm_id: Optional[str] = None
+        self._partial_turn_response: str = ""
         self._tool_pending: List[Dict[str, Any]] = []
         self._approved_actions: set = set()
         self._ctx_cache: tuple = (0.0, None)
@@ -341,6 +227,7 @@ class MultiGpuHybridSession:
         self._active_local_agent: Optional[Agent] = None
         self._current_agent_target: Optional[str] = None
         self._active_local_model: Optional[str] = None
+        self._active_cloud_options: tuple[str, int] = ("", 0)
         # Agents detached from sync code; closed on the next async call so MCP children are not leaked
         self._stale_agents: List[Agent] = []
         # Post-routing target of the turn in flight, used to attribute errors in /stats
@@ -457,6 +344,13 @@ class MultiGpuHybridSession:
     def _invalidate_local_agent(self):
         """Sync-safe: detaches the cached agent; it is closed by the next async call."""
         if self._active_local_agent is not None:
+            try:
+                conv = getattr(self._active_local_agent, "_conversation", None)
+                conn = getattr(conv, "_connection", None)
+                if conn is not None:
+                    conn._disconnecting = True
+            except Exception:
+                pass
             self._stale_agents.append(self._active_local_agent)
             self._active_local_agent = None
 
@@ -464,6 +358,10 @@ class MultiGpuHybridSession:
         stale, self._stale_agents = self._stale_agents, []
         for agent in stale:
             try:
+                conv = getattr(agent, "_conversation", None)
+                conn = getattr(conv, "_connection", None)
+                if conn is not None:
+                    conn._disconnecting = True
                 await agent.__aexit__(None, None, None)
             except Exception:
                 pass
@@ -527,20 +425,7 @@ class MultiGpuHybridSession:
         return self.endpoints
 
     def resolve_target_alias(self, alias_or_name: str) -> str:
-        s = alias_or_name.lower().strip()
-        if s in ("auto", "laya", "smart", "dynamic"):
-            return "auto"
-        if s in ("rocm", "amd", "9000", "gpu0"):
-            return "9000"
-        if s in ("cuda", "nvidia", "9002", "gpu1"):
-            return "9002"
-        if s == "9001":
-            return "9001" if "9001" in self.endpoints and "9002" not in self.endpoints else "9002"
-        if s in ("cloud", "gemini", "remote", "oauth"):
-            return "cloud"
-        if s in ("local", "default"):
-            return "9000" if self.endpoints.get("9000", {}).get("status") == "online" else "9002"
-        return s
+        return _routing_mod.resolve_target_alias(self, alias_or_name)
 
     def get_endpoint(self, target: str) -> Dict[str, Any]:
         """Resolves endpoint config for target ('9000', '9001', '9002', 'cuda', etc.)."""
@@ -912,182 +797,15 @@ class MultiGpuHybridSession:
 
     def _pop_pending_tool(self, res: Any) -> Dict[str, Any]:
         """Matches a finished tool result to the call recorded when it started."""
-        rid = getattr(res, "id", None)
-        raw_name = getattr(res, "name", "")
-        rname = str(getattr(raw_name, "value", raw_name) or "")
-        if rid is not None:
-            for i, p in enumerate(self._tool_pending):
-                if p["id"] == rid:
-                    return self._tool_pending.pop(i)
-        if rname:
-            for i, p in enumerate(self._tool_pending):
-                if p["name"] == rname:
-                    return self._tool_pending.pop(i)
-        if self._tool_pending:
-            return self._tool_pending.pop(0)
-        return {"name": rname or "tool", "summary": "", "t0": None, "step": 0}
+        return _pop_pending_tool_impl(self, res)
 
     def build_tool_hooks(self) -> List[Any]:
         """Creates async PreToolCallDecideHook and PostToolCallHook for live step tracking,
         loop detection, and step budget protection."""
-        @hooks.pre_tool_call_decide
-        def loop_guard(call: types.ToolCall) -> types.HookResult:
-            if getattr(self, "_active_ticker", None):
-                try:
-                    self._active_ticker.clear()
-                except Exception:
-                    pass
-            self._current_turn_tool_count += 1
-            c_name = getattr(call, "name", str(call))
-            c_args = getattr(call, "args", {}) or {}
+        return _build_tool_hooks_impl(self)
 
-            summary = (
-                c_args.get("CommandLine")
-                or c_args.get("AbsolutePath")
-                or c_args.get("TargetFile")
-                or c_args.get("file_path")
-                or c_args.get("Query")
-                or c_args.get("prompt")
-                or c_args.get("Instruction")
-                or c_args.get("task")
-                or ""
-            )
-            summary_clean = " ".join(str(summary).split())
-
-            if not self.json_output and self.verbose and c_args:
-                try:
-                    for line in json.dumps(c_args, indent=2, ensure_ascii=False).splitlines():
-                        say.detail(f"    {line}")
-                except Exception:
-                    pass
-
-            # Consecutive duplicate loop detection
-            try:
-                sig = (c_name, json.dumps(c_args, sort_keys=True))
-            except Exception:
-                sig = (c_name, str(c_args))
-
-            dup_count = sum(1 for s in self._recent_tool_calls[-2:] if s == sig)
-            if dup_count >= 2:
-                msg = (
-                    f"Execution blocked: Loop detected. Tool '{c_name}' was called with identical arguments "
-                    f"3 times consecutively. You must stop calling tools and provide your final response to the user now."
-                )
-                if not self.json_output:
-                    say.warn(f"Loop guard: blocked repeated {c_name} call (3x identical), forcing the model to respond")
-                return types.HookResult(allow=False, message=msg)
-
-            self._recent_tool_calls.append(sig)
-            self._turn_executed_tools.append({"name": c_name, "args": c_args})
-            self._last_tool_call = {"name": c_name, "args": c_args}
-
-            # Intercept read_url_content if model mistakenly passes local file:// scheme
-            if c_name == "read_url_content":
-                target_url = str(c_args.get("Url") or c_args.get("url") or "")
-                if target_url.startswith("file://"):
-                    file_path = target_url.removeprefix("file://")
-                    msg = (
-                        f"Error: `read_url_content` only supports web URLs (http:// or https://), not file schemes. "
-                        f"To read or view local file '{file_path}', use the `view_file` tool with AbsolutePath='{file_path}'."
-                    )
-                    if not self.json_output:
-                        say.warn("Intercepted invalid read_url_content call with file:// scheme -> redirected to view_file")
-                    return types.HookResult(allow=False, message=msg)
-
-            # Max steps budget check
-            if self.max_tool_steps_per_turn > 0 and self._current_turn_tool_count > self.max_tool_steps_per_turn:
-                msg = (
-                    f"Maximum tool call limit of {self.max_tool_steps_per_turn} steps reached for this turn. "
-                    f"Do not call any more tools. Conclude your turn and provide your final response to the user now."
-                )
-                if not self.json_output:
-                    say.warn(f"Step limit reached ({self.max_tool_steps_per_turn} steps), forcing a final response")
-                return types.HookResult(allow=False, message=msg)
-
-            self._tool_pending.append({
-                "id": getattr(call, "id", None), "name": str(getattr(c_name, "value", c_name)), "summary": summary_clean,
-                "t0": time.perf_counter(), "step": self._current_turn_tool_count,
-            })
-            self._start_status(f"[bold yellow]⚙ {c_name}[/bold yellow] [dim]{summary_clean[:60]}[/dim]")
-            return types.HookResult(allow=True)
-
-        @hooks.post_tool_call
-        def on_tool_result(res: types.ToolResult):
-            self._stop_status()
-            pending = self._pop_pending_tool(res)
-            if self.json_output:
-                return
-            elapsed = (time.perf_counter() - pending["t0"]) if pending.get("t0") else None
-            step_tag = f"step {pending['step']}/{self.max_tool_steps_per_turn}" if (self.max_tool_steps_per_turn > 0 and pending.get("step")) else ""
-
-            if res.error:
-                err_msg = " ".join(str(res.error).split())
-                say.tool_row(pending["name"], pending["summary"], ok=False, elapsed=elapsed, extra=err_msg[:40])
-                say.detail(f"    error: {err_msg[:400]}")
-                self._start_status("Thinking & generating response...")
-                return
-
-            out_str = ""
-            if isinstance(res.result, dict):
-                out_str = str(res.result.get("output") or res.result.get("content") or res.result)
-            elif isinstance(res.result, str):
-                out_str = res.result
-            elif res.result is not None:
-                out_str = str(res.result)
-
-            lines = [l for l in out_str.strip().splitlines() if l.strip()]
-            extra = " · ".join(x for x in (f"{len(lines)} lines" if lines else "", step_tag) if x)
-            say.tool_row(pending["name"], pending["summary"], ok=True, elapsed=elapsed, extra=extra)
-
-            if self.verbose and lines:
-                max_line = max(60, shutil.get_terminal_size((120, 24)).columns - 8)
-                shown, hidden = say.truncate_lines("\n".join(lines), 10)
-                for l in shown.splitlines():
-                    say.detail("    " + (l if len(l) <= max_line else l[:max_line - 3] + "..."))
-                if hidden:
-                    say.detail(f"    +{hidden} lines")
-
-            self._start_status("Thinking & generating response...")
-
-        all_hooks = [loop_guard, on_tool_result]
-
-        # External and extended lifecycle hooks (hooks.json, compaction, Bayesian gate)
-        if self.enable_hooks:
-            @hooks.on_compaction
-            def on_sdk_compaction(step: Any):
-                say.step("SDK Context Compaction hook triggered")
-                self.trigger_background_synthesis()
-
-            all_hooks.append(on_sdk_compaction)
-
-            if self.use_laya_adaptive_permissions:
-                @hooks.pre_tool_call_decide
-                def laya_bayesian_decide(call: types.ToolCall) -> types.HookResult:
-                    if not self.use_laya_adaptive_permissions or self._dangerously_skip_permissions:
-                        return types.HookResult(allow=True)
-                    c_name = getattr(call, "name", str(call))
-                    c_args = getattr(call, "args", {}) or {}
-                    action_summary = f"Tool: {c_name} Args: {json.dumps(c_args)}"
-                    is_safe, p_safe = self.laya.evaluate_action_safety(action_summary)
-                    if is_safe:
-                        say.step(f"auto-approved {c_name} (laya P(safe)={p_safe:.2f})")
-                        return types.HookResult(allow=True)
-                    sig = self._action_signature(c_name, c_args)
-                    if sig in self._approved_actions:
-                        return types.HookResult(allow=True)
-                    if self.json_output:
-                        return types.HookResult(allow=False, message=f"Blocked by Laya Bayesian gate: P(Safe)={p_safe:.2f} < 0.90")
-                    return types.HookResult(allow=True)
-
-                all_hooks.append(laya_bayesian_decide)
-
-            ext_hooks = ExternalHooksManager.build_lifecycle_hooks(self, ".")
-            all_hooks.extend(ext_hooks)
-
-        return all_hooks
-
-    def build_system_context(self, target: str, include_history: bool = True) -> str:
-        base_inst = (
+    def _base_system_identity(self) -> str:
+        return (
             "You are Antigravity, an expert software engineering autonomous agent.\n"
             "You have full access to codebase inspection, editing, and execution tools.\n\n"
             "CRITICAL OPERATIONAL RULES:\n"
@@ -1103,81 +821,203 @@ class MultiGpuHybridSession:
             "6. COMPLETION: Once your task is finished, output a crisp, formatted markdown summary of your findings or changes, and STOP calling tools."
         )
 
-        # Automatic project instructions injection (GEMINI.md, antigravity.md, etc.)
+    def _build_context_sections(self, target: str, include_history: bool = True, query: Optional[str] = None) -> List[tuple[str, str]]:
+        """Builds ordered (title, content) sections: static KV-cacheable prefix first, dynamic tail last."""
+        sections: List[tuple[str, str]] = []
+
+        # Zone 1: Static project instructions (GEMINI.md, antigravity.md, etc.)
         if self.auto_instructions:
             proj_instr, loaded_files = ProjectInstructions.load_instructions(".")
             if proj_instr:
-                base_inst += (
-                    f"\n\n[Project Guidelines & Context Files ({', '.join(loaded_files)})]\n"
-                    f"{proj_instr}\n"
-                    f"[End of Project Guidelines]\n"
-                )
+                sections.append((
+                    f"Project Guidelines ({', '.join(loaded_files)})",
+                    proj_instr,
+                ))
 
-        # Automatic repository symbol map injection
+        # Zone 1: Repository AST symbol map (git-dirty and query-ranked when available)
         if self.auto_repomap and getattr(self.repomap, "enabled", True):
-            repomap_text = self.repomap.get_cached_outline() if hasattr(self, "repomap") else RepoMap.get_cached_map(".")
+            active_query = query
+            if active_query is None and self.history:
+                for h in reversed(self.history):
+                    if h.get("role") == "user" and h.get("content"):
+                        active_query = h["content"]
+                        break
+            if hasattr(self, "repomap"):
+                repomap_text = self.repomap.get_cached_outline(query=active_query, git_boost=True)
+            else:
+                repomap_text = RepoMap.get_cached_map(".")
             if repomap_text:
-                base_inst += (
-                    f"\n\n[Codebase Architecture & AST Symbol Map (Auto-Discovered)]\n"
-                    f"{repomap_text}\n"
-                    f"[End of Codebase Symbol Map]\n"
-                )
+                sections.append((
+                    "Codebase Architecture & AST Symbol Map",
+                    repomap_text,
+                ))
 
-        # Automatic Inbuilt Kontexta Context & Knowledge Engine injection
+        # Zone 1: Inbuilt Kontexta Context & Knowledge Engine
         if self.enable_kontexta:
             kxta_prompt = KontextaManager.generate_context_prompt(".")
             if kxta_prompt:
-                base_inst += f"\n\n{kxta_prompt}\n"
+                sections.append(("Kontexta Knowledge", kxta_prompt))
 
         # Zone 2: Append-Only Frozen Epoch Blocks (KV-Cached Prefix)
         if hasattr(self, "compactor") and hasattr(self.compactor, "render_working_memory_prefix"):
             mem_prefix = self.compactor.render_working_memory_prefix()
             if mem_prefix:
-                base_inst += f"\n\n{mem_prefix}\n"
+                sections.append(("Working Memory", mem_prefix))
 
-        if not self.history or not include_history:
-            return base_inst
+        # Zone 3: Dynamic Conversation History tail
+        if self.history and include_history:
+            history_lines: List[str] = []
+            if len(self.history) > self._recent_entries:
+                older = self.history[:-self._recent_entries]
+                recent = self.history[-self._recent_entries:]
+                condensed = self.summarize_history_sync(older)
+                history_lines.append("[Prior Context Summary (Condensed)]")
+                history_lines.append(condensed)
+                history_lines.append("\n[Recent Conversation Turns]")
+                for turn in recent:
+                    tag = f"[{turn['target'].upper()} {turn['role'].upper()}]"
+                    history_lines.append(f"{tag}: {turn['content']}")
+            else:
+                for turn in self.history:
+                    tag = f"[{turn['target'].upper()} {turn['role'].upper()}]"
+                    history_lines.append(f"{tag}: {turn['content']}")
+            sections.append(("Conversation History", "\n".join(history_lines)))
 
-        # Sliding window: keep the last max_recent_turns verbatim, summarize earlier turns
-        history_lines = ["\n[Conversation History]"]
-        if len(self.history) > self._recent_entries:
-            older = self.history[:-self._recent_entries]
-            recent = self.history[-self._recent_entries:]
-            condensed = self.summarize_history_sync(older)
-            history_lines.append("[Prior Context Summary (Condensed)]")
-            history_lines.append(condensed)
-            history_lines.append("\n[Recent Conversation Turns]")
-            for turn in recent:
-                tag = f"[{turn['target'].upper()} {turn['role'].upper()}]"
-                history_lines.append(f"{tag}: {turn['content']}")
-        else:
-            for turn in self.history:
-                tag = f"[{turn['target'].upper()} {turn['role'].upper()}]"
-                history_lines.append(f"{tag}: {turn['content']}")
+        return sections
 
-        history_lines.append("[End of Conversation History]\n")
-        return base_inst + "\n" + "\n".join(history_lines)
+    def build_system_instructions(self, target: str, include_history: bool = True, query: Optional[str] = None) -> Any:
+        """Returns structured TemplatedSystemInstructions (static prefix -> dynamic tail) when supported by SDK."""
+        tsi_cls = getattr(types, "TemplatedSystemInstructions", None)
+        sec_cls = getattr(types, "SystemInstructionSection", None)
+        if tsi_cls is not None and sec_cls is not None:
+            sections = [
+                sec_cls(title=title, content=content)
+                for title, content in self._build_context_sections(target, include_history=include_history, query=query)
+            ]
+            return tsi_cls(identity=self._base_system_identity(), sections=sections)
+        return self.build_system_context(target, include_history=include_history)
+
+    def build_system_context(self, target: str, include_history: bool = True) -> str:
+        base_inst = self._base_system_identity()
+        for title, content in self._build_context_sections(target, include_history=include_history):
+            base_inst += f"\n\n[{title}]\n{content}\n[End of {title}]\n"
+        return base_inst
 
     # ── Session Persistence ───────────────────────────────────────────
+
+    @staticmethod
+    def _safe_session_filename(name: Optional[str], default_prefix: str) -> str:
+        """Sanitizes a user-supplied session/fork name so it can never escape SESSIONS_DIR."""
+        raw = (name or f"{default_prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}").strip()
+        base = os.path.basename(raw.replace("\\", "/"))
+        if base.endswith(".json"):
+            base = base[:-5]
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._-")
+        if not safe:
+            safe = f"{default_prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        filename = f"{safe}.json"
+        sessions_root = os.path.realpath(SESSIONS_DIR)
+        candidate = os.path.realpath(os.path.join(SESSIONS_DIR, filename))
+        if os.path.commonpath([sessions_root, candidate]) != sessions_root:
+            raise ValueError(f"Invalid session name: {name!r}")
+        return filename
+
+    def _serialize_frozen_epochs(self) -> List[Dict[str, Any]]:
+        """Serializes FrozenEpoch instances into JSON-safe plain dicts."""
+        import copy
+        if not hasattr(self, "compactor"):
+            return []
+        raw_epochs = getattr(self.compactor, "frozen_epochs", None)
+        if not isinstance(raw_epochs, list):
+            return []
+        out: List[Dict[str, Any]] = []
+        for e in raw_epochs:
+            if hasattr(e, "to_dict"):
+                out.append(e.to_dict())
+            elif isinstance(e, dict):
+                out.append(copy.deepcopy(e))
+            elif hasattr(e, "epoch_id") and hasattr(e, "ledger"):
+                out.append({
+                    "epoch_id": int(e.epoch_id),
+                    "turn_range": list(e.turn_range),
+                    "kontexta_ref": e.kontexta_ref,
+                    "git_tree_sha": e.git_tree_sha,
+                    "ledger": copy.deepcopy(e.ledger),
+                })
+        return out
+
+    def _restore_frozen_epochs(self, raw_epochs: List[Any]) -> None:
+        """Restores FrozenEpoch instances onto self.compactor (clearing stale epochs first)."""
+        if not hasattr(self, "compactor") or not hasattr(self.compactor, "frozen_epochs"):
+            return
+        from ..agents.compactor import FrozenEpoch
+        restored: List[FrozenEpoch] = []
+        for item in raw_epochs or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                tr = item.get("turn_range", (0, 0))
+                turn_range = (int(tr[0]), int(tr[1])) if isinstance(tr, (list, tuple)) and len(tr) >= 2 else (0, 0)
+                restored.append(FrozenEpoch(
+                    epoch_id=int(item.get("epoch_id", len(restored) + 1)),
+                    turn_range=turn_range,
+                    kontexta_ref=str(item.get("kontexta_ref", "")),
+                    git_tree_sha=item.get("git_tree_sha"),
+                    ledger=dict(item.get("ledger") or {}),
+                ))
+            except Exception:
+                continue
+        self.compactor.frozen_epochs = restored
 
     def save_session(self, name: Optional[str] = None) -> str:
         """Saves current conversation history, active target, and state to disk."""
         os.makedirs(SESSIONS_DIR, exist_ok=True)
-        if not name:
-            name = f"session_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-        if not name.endswith(".json"):
-            name += ".json"
-        filepath = os.path.join(SESSIONS_DIR, name)
+        filename = self._safe_session_filename(name, "session")
+        filepath = os.path.join(SESSIONS_DIR, filename)
         data = {
             "version": 1,
             "saved_at": datetime.now().isoformat(),
             "active_target": self.active_target,
             "cloud_model": self.cloud_model,
+            "thinking_level": getattr(self, "thinking_level", ""),
             "turns_count": len(self.history) // 2,
             "history": self.history,
+            "working_memory_epochs": self._serialize_frozen_epochs(),
         }
         with open(filepath, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
+        self.active_session_name = filename[:-5]
+        return filepath
+
+    def fork_session(self, name: Optional[str] = None) -> str:
+        """Forks the current session (history, working memory, checkpoint ref) into a new saved branch."""
+        import copy
+        os.makedirs(SESSIONS_DIR, exist_ok=True)
+        filename = self._safe_session_filename(name, "fork")
+        filepath = os.path.join(SESSIONS_DIR, filename)
+
+        latest_cp = None
+        if self.checkpoints:
+            cp = self.checkpoints[-1]
+            latest_cp = {k: cp.get(k) for k in ("before", "after", "prompt") if k in cp}
+
+        data = {
+            "version": 2,
+            "forked_from": getattr(self, "active_session_name", None),
+            "saved_at": datetime.now().isoformat(),
+            "active_target": self.active_target,
+            "cloud_model": self.cloud_model,
+            "thinking_level": getattr(self, "thinking_level", ""),
+            "turns_count": len(self.history) // 2,
+            "history": copy.deepcopy(self.history),
+            "working_memory_epochs": self._serialize_frozen_epochs(),
+            "checkpoint": latest_cp,
+        }
+        with open(filepath, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+
+        self.active_session_name = filename[:-5]
+        self._invalidate_local_agent()
         return filepath
 
     def load_session(self, name: str) -> bool:
@@ -1197,6 +1037,12 @@ class MultiGpuHybridSession:
         self.history = data.get("history", [])
         if "active_target" in data:
             self.active_target = self.resolve_target_alias(data["active_target"])
+        if data.get("cloud_model"):
+            self.cloud_model = data["cloud_model"]
+        if "thinking_level" in data and isinstance(data["thinking_level"], str):
+            self.thinking_level = data["thinking_level"]
+        self._restore_frozen_epochs(data.get("working_memory_epochs") or [])
+        self.active_session_name = os.path.splitext(os.path.basename(target_path))[0]
         self._invalidate_local_agent()
         return True
 
@@ -1428,16 +1274,25 @@ class MultiGpuHybridSession:
 
         if target == "cloud":
             live_model = self.cloud_model
+            cloud_opts = (getattr(self, "thinking_level", ""), int(getattr(self, "max_output_tokens", 0) or 0))
             if (
                 self._active_local_agent is not None
                 and self._current_agent_target == "cloud"
                 and self._active_local_model == live_model
+                and getattr(self, "_active_cloud_options", ("", 0)) == cloud_opts
             ):
                 if isinstance(self._active_local_agent, OAuthCloudAgent):
                     return self._active_local_agent
                 conv = getattr(self._active_local_agent, "_conversation", None)
                 conn = getattr(conv, "_connection", None)
-                if conv is None or (conn and getattr(conn, "is_idle", True) is False):
+                proc = getattr(conn, "_process", None) if conn else None
+                reader = getattr(conn, "_reader_task", None) if conn else None
+                if (
+                    conv is None
+                    or (conn and getattr(conn, "is_idle", True) is False)
+                    or (proc is not None and callable(getattr(proc, "poll", None)) and proc.poll() is not None)
+                    or (reader is not None and callable(getattr(reader, "done", None)) and reader.done())
+                ):
                     await self.reset_local_agent()
                 else:
                     return self._active_local_agent
@@ -1450,6 +1305,7 @@ class MultiGpuHybridSession:
                 self._active_local_agent = OAuthCloudAgent(self)
                 self._current_agent_target = "cloud"
                 self._active_local_model = live_model
+                self._active_cloud_options = cloud_opts
                 return self._active_local_agent
 
             if not self.api_key and not self.has_oauth:
@@ -1458,9 +1314,16 @@ class MultiGpuHybridSession:
                     "or login via Google Antigravity OAuth ('agy auth login')."
                 )
 
-            system_instructions = await asyncio.to_thread(self.build_system_context, "cloud")
-            config = LocalAgentConfig(
-                model=self.cloud_model,
+            system_instructions = await asyncio.to_thread(self.build_system_instructions, "cloud")
+            skill_dirs = SkillsManager.skill_dirs(".") if getattr(self, "enable_skills", True) else []
+            cloud_target = build_cloud_model_target(
+                self.cloud_model,
+                self.api_key,
+                getattr(self, "thinking_level", ""),
+                getattr(self, "max_output_tokens", 0),
+            )
+            cloud_kwargs: Dict[str, Any] = dict(
+                model=cloud_target,
                 api_key=self.api_key,
                 system_instructions=system_instructions,
                 capabilities=CapabilitiesConfig(),
@@ -1468,12 +1331,16 @@ class MultiGpuHybridSession:
                 hooks=self.build_tool_hooks(),
                 mcp_servers=self._mcp_servers,
             )
+            if skill_dirs:
+                cloud_kwargs["skills_paths"] = skill_dirs
+            config = LocalAgentConfig(**cloud_kwargs)
             try:
                 new_agent = Agent(config)
                 await new_agent.__aenter__()
                 self._active_local_agent = new_agent
                 self._current_agent_target = "cloud"
                 self._active_local_model = live_model
+                self._active_cloud_options = cloud_opts
                 return self._active_local_agent
             except Exception as e:
                 if self.has_oauth:
@@ -1481,6 +1348,7 @@ class MultiGpuHybridSession:
                     self._active_local_agent = OAuthCloudAgent(self)
                     self._current_agent_target = "cloud"
                     self._active_local_model = live_model
+                    self._active_cloud_options = cloud_opts
                     return self._active_local_agent
                 raise
 
@@ -1531,7 +1399,14 @@ class MultiGpuHybridSession:
         ):
             conv = getattr(self._active_local_agent, "_conversation", None)
             conn = getattr(conv, "_connection", None)
-            if conv is None or (conn and getattr(conn, "is_idle", True) is False):
+            proc = getattr(conn, "_process", None) if conn else None
+            reader = getattr(conn, "_reader_task", None) if conn else None
+            if (
+                conv is None
+                or (conn and getattr(conn, "is_idle", True) is False)
+                or (proc is not None and callable(getattr(proc, "poll", None)) and proc.poll() is not None)
+                or (reader is not None and callable(getattr(reader, "done", None)) and reader.done())
+            ):
                 await self.reset_local_agent()
             else:
                 return self._active_local_agent
@@ -1541,16 +1416,35 @@ class MultiGpuHybridSession:
                 say.step(f"model switched on {ep['name']}: {ep['filename']}")
             await self.reset_local_agent()
 
-        system_instructions = await asyncio.to_thread(self.build_system_context, target)
-        config = LocalOpenAIAgentConfig(
+        system_instructions = await asyncio.to_thread(self.build_system_instructions, target)
+        skill_dirs = SkillsManager.skill_dirs(".") if getattr(self, "enable_skills", True) else []
+        max_ctx = self.get_context_metrics(target).get("max_ctx") or (32768 if target in ("9001", "9002") else 131072)
+        compact_thresh = max(16384, int(max_ctx * 0.75))
+        cap_kwargs: Dict[str, Any] = {"compaction_threshold": compact_thresh}
+        mcp_max_bytes = int(getattr(self, "mcp_max_output_bytes", 0) or 0) or (
+            DEFAULT_MCP_MAX_OUTPUT_BYTES_CUDA if target in ("9001", "9002") else DEFAULT_MCP_MAX_OUTPUT_BYTES_ROCM
+        )
+        if not hasattr(CapabilitiesConfig, "model_fields") or "mcp_max_output_bytes" in CapabilitiesConfig.model_fields:
+            cap_kwargs["mcp_max_output_bytes"] = mcp_max_bytes
+        trunc_cls = getattr(types, "ToolOutputTruncationConfig", None)
+        if trunc_cls is not None:
+            cap_kwargs["tool_output_truncation_config"] = trunc_cls(max_tokens=8000)
+        comp_cls = getattr(types, "CompactionConfig", None)
+        comp_cfg = comp_cls(token_threshold=compact_thresh) if comp_cls is not None else None
+
+        local_kwargs: Dict[str, Any] = dict(
             model=ep["model"],
             base_url=ep["url"],
             system_instructions=system_instructions,
-            capabilities=CapabilitiesConfig(),
+            capabilities=CapabilitiesConfig(**cap_kwargs),
+            compaction_config=comp_cfg,
             policies=self.get_policies(),
             hooks=self.build_tool_hooks(),
             mcp_servers=self._mcp_servers,
         )
+        if skill_dirs:
+            local_kwargs["skills_paths"] = skill_dirs
+        config = LocalOpenAIAgentConfig(**local_kwargs)
 
         new_agent = Agent(config)
         await new_agent.__aenter__()
@@ -1575,8 +1469,14 @@ class MultiGpuHybridSession:
     def _make_backend_config(self, target: str):
         target = self.resolve_target_alias(target)
         if target == "cloud":
+            cloud_target = build_cloud_model_target(
+                self.cloud_model,
+                self.api_key,
+                getattr(self, "thinking_level", ""),
+                getattr(self, "max_output_tokens", 0),
+            )
             return LocalAgentConfig(
-                model=self.cloud_model,
+                model=cloud_target,
                 api_key=self.api_key,
                 capabilities=CapabilitiesConfig(),
                 policies=self.get_policies(),
@@ -1674,6 +1574,26 @@ class MultiGpuHybridSession:
         ]
         return any(t in s for t in triggers)
 
+    @staticmethod
+    def _is_cancelled_error(e: BaseException) -> bool:
+        if isinstance(e, asyncio.CancelledError):
+            return True
+        name = type(e).__name__.lower()
+        if "cancelled" in name or "canceled" in name:
+            return True
+        s = str(e).lower()
+        if "cancellederror" in s or "turn was cancelled" in s or "interrupted by user" in s:
+            return True
+        if "ws close code 1006" in s or "websocket closed 1006" in s:
+            try:
+                task = asyncio.current_task()
+                if task is not None and getattr(task, "cancelling", lambda: 1)() > 0:
+                    return True
+            except RuntimeError:
+                pass
+            return True
+        return False
+
     async def run_turn(
         self,
         prompt: str,
@@ -1720,7 +1640,7 @@ class MultiGpuHybridSession:
                 if removed > 0:
                     say.step(f"proactively compacted {max(1, removed // 2)} turn(s)")
 
-        ticker = SingleLineThoughtTicker(enabled=not self.json_output)
+        ticker = SingleLineThoughtTicker(enabled=not self.json_output and on_thought is None)
         self._active_ticker = ticker
 
         def _mark_ttft() -> None:
@@ -1732,10 +1652,13 @@ class MultiGpuHybridSession:
         last_err: Optional[Exception] = None
         response = None
 
+        clean_prompt, agent_payload, _, _ = self._prepare_turn_attachments(prompt)
+        prompt = clean_prompt
+
         for attempt in range(1, MAX_RUN_ATTEMPTS + 1):
             stream_err: Optional[Exception] = None
             try:
-                response = await agent.chat(prompt)
+                response = await agent.chat(agent_payload)
 
                 async def _consume_thoughts():
                     if hasattr(response, "thoughts"):
@@ -1745,7 +1668,9 @@ class MultiGpuHybridSession:
                                     break
                                 _mark_ttft()
                                 if chunk:
-                                    ticker.feed_thought(chunk)
+                                    if ticker.enabled:
+                                        self._stop_rich_status()
+                                        ticker.feed_thought(chunk)
                                 if on_thought and chunk:
                                     on_thought(chunk)
                         except Exception:
@@ -1791,35 +1716,58 @@ class MultiGpuHybridSession:
                     asyncio.create_task(_consume_tools()),
                     asyncio.create_task(_consume_tokens()),
                 ]
-
-                if cancel_event:
-                    cancel_waiter = asyncio.create_task(cancel_event.wait())
-                    done, pending = await asyncio.wait(
-                        [*stream_tasks, cancel_waiter],
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    if cancel_waiter in done:
-                        for t in stream_tasks:
-                            t.cancel()
-                        if hasattr(response, "cancel"):
-                            try:
-                                await response.cancel()
-                            except Exception:
-                                pass
+                cancel_waiter: Optional[asyncio.Task] = None
+                try:
+                    if cancel_event:
+                        cancel_waiter = asyncio.create_task(cancel_event.wait())
+                        done, pending = await asyncio.wait(
+                            [*stream_tasks, cancel_waiter],
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if cancel_waiter in done:
+                            for t in stream_tasks:
+                                t.cancel()
+                            if hasattr(response, "cancel"):
+                                try:
+                                    await response.cancel()
+                                except Exception:
+                                    pass
+                        else:
+                            cancel_waiter.cancel()
+                            await asyncio.gather(*stream_tasks, return_exceptions=True)
                     else:
-                        cancel_waiter.cancel()
                         await asyncio.gather(*stream_tasks, return_exceptions=True)
-                else:
-                    await asyncio.gather(*stream_tasks, return_exceptions=True)
+                except asyncio.CancelledError:
+                    for t in stream_tasks:
+                        t.cancel()
+                    if cancel_waiter is not None:
+                        cancel_waiter.cancel()
+                    if hasattr(response, "cancel"):
+                        try:
+                            await response.cancel()
+                        except Exception:
+                            pass
+                    ticker.clear()
+                    self._stop_status()
+                    await self.reset_local_agent()
+                    raise
 
                 if stream_err and not (cancel_event and cancel_event.is_set()):
                     raise stream_err
                 break
 
+            except asyncio.CancelledError:
+                ticker.clear()
+                self._stop_status()
+                await self.reset_local_agent()
+                raise
             except Exception as e:
                 last_err = e
-                if cancel_event and cancel_event.is_set():
-                    raise
+                if (cancel_event and cancel_event.is_set()) or self._is_cancelled_error(e):
+                    ticker.clear()
+                    self._stop_status()
+                    await self.reset_local_agent()
+                    raise asyncio.CancelledError("Turn interrupted by user") from e
                 if self._is_exceed_context_error(e) and attempt < MAX_RUN_ATTEMPTS and target != "cloud":
                     say.warn("Context size exceeded, auto-compacting and resetting local agent...")
                     target_keep = max(0, 2 - attempt)
@@ -1883,6 +1831,22 @@ class MultiGpuHybridSession:
         except Exception:
             return None
 
+    def _stop_rich_status(self):
+        """Stops Rich console status spinner so it doesn't conflict with SingleLineThoughtTicker."""
+        if getattr(self, "_active_status_mock", None):
+            try:
+                self._active_status_mock.stop()
+            except Exception:
+                pass
+            self._active_status_mock = None
+        try:
+            from ..terminal import ui
+            if getattr(ui, "_active_status", None) is not None:
+                ui._active_status.stop()
+                ui._active_status = None
+        except Exception:
+            pass
+
     def _stop_status(self):
         if getattr(self, "_active_ticker", None):
             try:
@@ -1904,6 +1868,7 @@ class MultiGpuHybridSession:
     async def _consume_token_stream(self, token_stream, status_msg: str = "Thinking & generating response...") -> tuple[str, int, Optional[float]]:
         """Consumes an async token stream, rendering Markdown live when rich is available.
         Multiplexes native SDK triple-streams (.thoughts, .tool_calls, and text deltas) concurrently."""
+        self._partial_turn_response = ""
         full_response: List[str] = []
         token_count = 0
         t_first = None
@@ -1917,12 +1882,17 @@ class MultiGpuHybridSession:
             width = max(20, (console.width if console else 80) - 16)
 
             async def _drain_thoughts():
-                nonlocal thought_tail
+                nonlocal thought_tail, status
                 try:
                     async for chunk in token_stream.thoughts:
-                        if chunk:
+                        if not chunk:
+                            continue
+                        if ticker.enabled:
+                            if status:
+                                self._stop_rich_status()
+                                status = None
                             ticker.feed_thought(chunk)
-                        if status and chunk:
+                        elif status:
                             from rich.markup import escape
                             thought_tail = (thought_tail + chunk)[-400:]
                             line = " ".join(thought_tail.split())[-width:]
@@ -1974,6 +1944,8 @@ class MultiGpuHybridSession:
             try:
                 await asyncio.gather(_drain_thoughts(), _drain_tool_calls(), _drain_text())
             finally:
+                if full_response:
+                    self._partial_turn_response = "".join(full_response).strip()
                 ticker.clear()
                 self._stop_status()
                 renderer.stop()
@@ -1999,13 +1971,17 @@ class MultiGpuHybridSession:
                     raw_token = getattr(item, "text", "") if chunks is not None else item
                     if kind == "Thought":
                         if raw_token:
-                            ticker.feed_thought(raw_token)
-                        if status and raw_token:
-                            from rich.markup import escape
-                            thought_tail = (thought_tail + raw_token)[-400:]
-                            line = " ".join(thought_tail.split())[-width:]
-                            if line:
-                                status.update(f"[dim]thinking: {escape(line)}[/dim]")
+                            if ticker.enabled:
+                                if status:
+                                    self._stop_rich_status()
+                                    status = None
+                                ticker.feed_thought(raw_token)
+                            elif status:
+                                from rich.markup import escape
+                                thought_tail = (thought_tail + raw_token)[-400:]
+                                line = " ".join(thought_tail.split())[-width:]
+                                if line:
+                                    status.update(f"[dim]thinking: {escape(line)}[/dim]")
                         continue
                     if kind == "ToolCall":
                         ticker.clear()
@@ -2028,11 +2004,20 @@ class MultiGpuHybridSession:
                     token_count += 1
                     renderer.feed(carry)
             finally:
+                if full_response:
+                    self._partial_turn_response = "".join(full_response).strip()
                 ticker.clear()
                 self._stop_status()
                 renderer.stop()
 
             self._last_usage_metadata = getattr(token_stream, "usage_metadata", None)
+            if self._last_usage_metadata:
+                reported_cand = getattr(self._last_usage_metadata, "candidates_token_count", None)
+                if reported_cand is not None and reported_cand > 0:
+                    token_count = reported_cand
+                reported_prompt = getattr(self._last_usage_metadata, "prompt_token_count", None)
+                if reported_prompt is not None and reported_prompt > 0:
+                    self._last_prompt_tokens = reported_prompt
             return "".join(full_response).strip(), token_count, t_first
 
     async def chat_cloud_oauth(
@@ -2043,282 +2028,27 @@ class MultiGpuHybridSession:
         quiet: bool = False,
     ) -> str:
         """Executes a cloud turn using the existing Google OAuth session via agy CLI."""
-        context_prefix = ""
-        if self.history:
-            lines = []
-            recent = self.history[-self._recent_entries:] if self._recent_entries else []
-            # Keep the distilled working memory if it fell outside the recent window
-            first = self.history[0]
-            if first not in recent and "[SYSTEM: Context compacted" in first.get("content", ""):
-                lines.append(f"[WORKING MEMORY]: {first['content'].strip()[:3000]}")
-            for t in recent:
-                role = t.get("role", "").upper()
-                content = t.get("content", "").strip()
-                lines.append(f"[{role}]: {content[:1500]}")
-            context_prefix = "\n".join(lines) + "\n\n"
-
-        project_ctx = self._cloud_project_context() if with_project_context else ""
-        full_prompt = f"{project_ctx}{context_prefix}[USER]: {prompt}" if (context_prefix or project_ctx) else prompt
-
-        idle_timeout_secs = getattr(self, "cloud_idle_timeout", DEFAULT_CLOUD_IDLE_TIMEOUT)
-        try:
-            env_val = os.environ.get("KXTC_CLOUD_IDLE_TIMEOUT")
-            if env_val is not None:
-                idle_timeout_secs = int(env_val)
-        except (ValueError, TypeError):
-            pass
-
-        MAX_TOTAL_SECS = 7200
-
-        cmd = [
-            "agy",
-            "--model", self.cloud_model,
-            "--print-timeout", "0",
-            "--output-format", "stream-json",
-        ]
-        if self._dangerously_skip_permissions:
-            cmd.append("--dangerously-skip-permissions")
-        cmd.extend(["--print", full_prompt])
-
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        return await chat_cloud_oauth_impl(
+            self,
+            prompt,
+            with_project_context=with_project_context,
+            on_token=on_token,
+            quiet=quiet,
         )
 
-        status = None
-        if not quiet and (RICH_AVAILABLE and not self.json_output):
-            status = console.status(f"[bold #60a5fa]Contacting Google Cloud ({self.cloud_model})...[/bold #60a5fa]", spinner="dots")
-            status.start()
-        elif not quiet and not self.json_output:
-            say.step(f"contacting Google Cloud ({self.cloud_model})")
-
-        stderr_lines = []
-        async def drain_stderr():
-            while True:
-                line = await proc.stderr.readline()
-                if not line:
-                    break
-                stderr_lines.append(line.decode("utf-8", errors="replace"))
-
-        stderr_task = asyncio.create_task(drain_stderr())
-        collected_text = []
-        cleared_spinner = False
-        renderer = StreamRenderer(markdown=self.render_markdown, enabled=(not quiet and not self.json_output))
-        t_turn_start = time.perf_counter()
-        in_tool_execution = False
-
-        async def read_stream():
-            nonlocal cleared_spinner, status, in_tool_execution
-            while True:
-                elapsed = time.perf_counter() - t_turn_start
-                if elapsed > MAX_TOTAL_SECS:
-                    raise asyncio.TimeoutError(f"Cloud turn exceeded maximum limit ({MAX_TOTAL_SECS}s)")
-
-                # When a tool is actively running (e.g. running test suites, builds),
-                # do not abort on idle timeout; only enforce idle timeout when waiting for model tokens.
-                wait_timeout = None if in_tool_execution else (idle_timeout_secs if idle_timeout_secs > 0 else None)
-                if wait_timeout is not None:
-                    wait_timeout = min(wait_timeout, max(1.0, MAX_TOTAL_SECS - elapsed))
-                    try:
-                        line = await asyncio.wait_for(proc.stdout.readline(), timeout=wait_timeout)
-                    except asyncio.TimeoutError:
-                        raise asyncio.TimeoutError(f"Cloud model stalled (no activity for {int(wait_timeout)}s)")
-                else:
-                    line = await proc.stdout.readline()
-
-                if not line:
-                    break
-                line_str = line.decode("utf-8", errors="replace").strip()
-                if not line_str:
-                    continue
-                try:
-                    data = json.loads(line_str)
-                except Exception:
-                    continue
-
-                event = data.get("event")
-                if event == "step_update":
-                    su = data.get("step_update", {})
-                    stype = su.get("step_type")
-                    state = su.get("state")
-
-                    if stype == "tool":
-                        in_tool_execution = (state == "ACTIVE")
-                        if state == "ACTIVE" and not quiet and not self.json_output:
-                            renderer.stop()
-                            tool_name = su.get("tool_name", "tool")
-                            params = su.get("tool_info", {}).get("parameters", {})
-                            summary = (
-                                params.get("CommandLine")
-                                or params.get("AbsolutePath")
-                                or params.get("TargetFile")
-                                or params.get("file_path")
-                                or params.get("Query")
-                                or params.get("prompt")
-                                or params.get("Instruction")
-                                or params.get("task")
-                                or ""
-                            )
-                            summary_clean = " ".join(str(summary).split())
-                            if status:
-                                status.stop()
-                                status = None
-                            sys.stdout.write("\r\033[K")
-                            sys.stdout.flush()
-                            clip = summary_clean if len(summary_clean) <= 100 else summary_clean[:97] + "..."
-                            if console:
-                                console.print(f" [bold cyan]⚙ {tool_name}[/bold cyan] [dim]{clip}[/dim]")
-                            else:
-                                say.tool_row(f"cloud:{tool_name}", clip)
-
-                    elif stype == "agent_response":
-                        in_tool_execution = False
-                        delta = su.get("text_delta")
-                        if delta:
-                            if status:
-                                status.stop()
-                                status = None
-                            if not quiet and not cleared_spinner and not self.json_output:
-                                sys.stdout.write("\r\033[K")
-                                sys.stdout.flush()
-                                cleared_spinner = True
-                            collected_text.append(delta)
-                            if on_token:
-                                on_token(delta)
-                            if not quiet:
-                                renderer.feed(delta)
-
-                elif event == "result":
-                    in_tool_execution = False
-
-        try:
-            await read_stream()
-            await stderr_task
-            await proc.wait()
-        except asyncio.CancelledError:
-            # ESC/Ctrl+C: don't leave the agy subprocess running in the background
-            stderr_task.cancel()
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2)
-            except BaseException:
-                pass
-            if status:
-                status.stop()
-            renderer.stop()
-            raise
-        except asyncio.TimeoutError as te:
-            stderr_task.cancel()
-            try:
-                proc.kill()
-                await proc.wait()
-            except Exception:
-                pass
-            if status:
-                status.stop()
-            renderer.stop()
-            if not cleared_spinner and not self.json_output:
-                sys.stdout.write("\r\033[K")
-                sys.stdout.flush()
-            raise RuntimeError(
-                f"Cloud model timed out ({te}) — Laya will escalate to local GPU"
-            )
-
-        if status:
-            status.stop()
-        renderer.stop()
-        if not cleared_spinner and not self.json_output:
-            sys.stdout.write("\r\033[K")
-            sys.stdout.flush()
-
-        combined_out = "".join(collected_text).strip()
-        err_decoded = "".join(stderr_lines).strip()
-
-        if not combined_out:
-            if err_decoded:
-                raise RuntimeError(f"Cloud model unreachable: {err_decoded}")
-            elif proc.returncode != 0:
-                raise RuntimeError(f"Cloud provider returned error code {proc.returncode}")
-
-        return combined_out
-
     def _validate_target(self, target: str) -> str:
-        if target != "cloud" and target not in self.endpoints:
-            raise ValueError(f"Unknown target '{target}'. Use auto, 9000 (rocm), 9002 (cuda) or cloud.")
-        return target
+        return _routing_mod.validate_target(self, target)
 
     async def _route_auto(self, prompt: str) -> str:
         """Laya System 1 decision pass for target 'auto'; returns a concrete target id."""
-        if self.auto_shift:
-            is_git, git_conf = self.laya.is_git_action(prompt)
-            if is_git and self.endpoints["9000"]["status"] == "online":
-                say.step(f"routed to ROCm (git action, laya {git_conf * 100:.0f}%)")
-                say.detail(f"Laya System 1 (~33ms): Git Action -> AMD ROCm (Gemma 4 A4B Fast MoE), confidence {git_conf * 100:.1f}%")
-                return "9000"
-        is_build, build_conf = self.laya.is_build_action(prompt)
-        if is_build:
-            say.step(f"routed to CUDA (build and test, laya {build_conf * 100:.0f}%)")
-            say.detail(f"Laya System 1 (~33ms): Build & Test Verification -> NVIDIA CUDA Subagent (:9002), confidence {build_conf * 100:.1f}%")
-            return "9002"
-        route_res = self.laya.route_prompt(prompt)
-        if inspect.isawaitable(route_res):
-            route_res = await route_res
-        if hasattr(route_res, "recommended_target"):
-            routed_id = route_res.recommended_target
-            conf = round(1.0 - route_res.complexity_score, 3)
-        else:
-            routed_id, conf = route_res
-        routed_id = self.resolve_target_alias(routed_id)
-        if routed_id == "cloud":
-            short, routed_name = "Cloud", f"Google Cloud ({self.cloud_model})"
-        elif routed_id in self.endpoints:
-            ep = self.endpoints[routed_id]
-            fn = ep.get("filename") or ep.get("name_friendly") or "Unknown Model"
-            short, routed_name = ep["name"].split(" ")[0], f"{ep['desc']} [{fn}]"
-        else:
-            short = routed_name = routed_id
-        say.step(f"routed to {short} (laya {conf * 100:.0f}%)")
-        say.detail(f"Laya System 1 (~33ms): 'choice' -> {routed_name}, confidence {conf * 100:.1f}%")
-        return routed_id
+        return await _routing_mod.route_auto(self, prompt)
 
     async def _autoshift_rocm_model(self, prompt: str):
         """Hot-swaps the :9000 model (Gemma 4 MoE for git, Qwen Dense for dev activities/reasoning) when needed."""
-        ep_9000 = self.endpoints.get("9000", {})
-        is_online = (
-            ep_9000.get("status") == "online"
-            and (bool(ep_9000.get("model")) or bool(ep_9000.get("filename")) or bool(ep_9000.get("id")))
-            and ep_9000.get("filename") != "[Offline / No Model Loaded]"
-        )
-        current = " ".join((ep_9000.get(k) or "").lower() for k in ("id", "filename", "name_friendly"))
-        is_git, git_conf = self.laya.is_git_action(prompt)
-        if is_git:
-            if is_online and FAST_GIT_FAMILY in current:
-                return
-            say.step("git action: swapping :9000 to Gemma 4 A4B")
-            say.detail(f"Laya Auto-Shift: git action detected (P={git_conf*100:.1f}%), hot-swapping for rapid execution")
-            wanted = self.fast_git_model
-        else:
-            if is_online and DENSE_CODE_FAMILY in current:
-                return
-            catalog = await asyncio.to_thread(self.get_catalog)
-            if not any(self.dense_code_model.lower() in m.get("id", "").lower() for m in catalog):
-                return
-            say.step("dev activity: swapping :9000 to Qwen 27B Dense")
-            say.detail("Laya Auto-Shift: dev activity detected, switching to Qwen 27B Dense for code execution")
-            wanted = self.dense_code_model
-        if await self.switch_model(wanted):
-            await asyncio.to_thread(self.refresh_endpoints)
+        return await _routing_mod.autoshift_rocm_model(self, prompt)
 
     def _escalation_label(self, target: str) -> str:
-        if target == "cloud":
-            return f"Cloud ({self.cloud_model})"
-        ep = self.endpoints[target]
-        return f"{ep['name']} [{ep['filename']}]"
+        return _routing_mod.escalation_label(self, target)
 
     def _print_local_metrics(self, target: str, tokens: int, tps: float, ttft_ms: float, total_dur: float):
         if not self.show_metrics or self.json_output or tokens <= 0:
@@ -2326,11 +2056,37 @@ class MultiGpuHybridSession:
         ctx_badge = self.format_context_badge(target, reset_col=UI.GRAY)
         say.dim(f"  {tps:.1f} tok/s · {tokens} tokens · TTFT {ttft_ms:.0f}ms · {total_dur:.2f}s · {ctx_badge}")
 
-    async def _run_escalation(self, escalate_to: str, prompt: str):
+    def _prepare_turn_attachments(self, prompt: str) -> tuple[str, Any, str, List[str]]:
+        """Extracts @media tokens + queued /attach paths, surfacing any load warnings."""
+        clean_prompt, prompt_media, attach_warnings = extract_media_attachments(prompt, cwd=os.getcwd())
+        for w in attach_warnings:
+            say.warn(w)
+        pending = list(getattr(self, "pending_attachments", []) or [])
+        if pending:
+            self.pending_attachments.clear()
+        media_paths = list(dict.fromkeys([*pending, *prompt_media]))
+        if media_paths:
+            prompt = clean_prompt
+            if not self.json_output:
+                say.step(f"attached {len(media_paths)} media file(s)")
+        agent_payload, load_warnings = load_media_payload(prompt, media_paths) if media_paths else (prompt, [])
+        for w in load_warnings:
+            say.warn(w)
+        cloud_prompt = format_media_fallback_text(prompt, media_paths) if media_paths else prompt
+        return prompt, agent_payload, cloud_prompt, media_paths
+
+    async def _run_escalation(
+        self,
+        escalate_to: str,
+        prompt: str,
+        *,
+        agent_payload: Any = None,
+        cloud_prompt: Optional[str] = None,
+    ):
         """Runs the prompt on the escalation target; returns (text, tokens, tps, ttft_ms, total_s, final_target)."""
         if escalate_to == "cloud":
             t_start = time.perf_counter()
-            text = await self.chat_cloud_oauth(prompt)
+            text = await self.chat_cloud_oauth(cloud_prompt if cloud_prompt is not None else prompt)
             total = time.perf_counter() - t_start
             if self.show_metrics and not self.json_output:
                 ctx_badge = self.format_context_badge("cloud", reset_col=UI.GRAY)
@@ -2339,7 +2095,7 @@ class MultiGpuHybridSession:
 
         agent = await self.get_or_switch_local_agent(escalate_to)
         t_start = time.perf_counter()
-        stream = await agent.chat(prompt)
+        stream = await agent.chat(agent_payload if agent_payload is not None else prompt)
         text, tokens, t_first = await self._consume_token_stream(stream)
         t_end = time.perf_counter()
         ttft_ms = ((t_first - t_start) * 1000) if t_first else 0
@@ -2353,6 +2109,8 @@ class MultiGpuHybridSession:
         self._last_usage_metadata = None  # never reuse a previous turn's token usage
         requested = self.resolve_target_alias(force_target or self.active_target)
         target = requested if requested == "auto" else self._validate_target(requested)
+
+        prompt, agent_payload, cloud_prompt, _ = self._prepare_turn_attachments(prompt)
 
         # Dynamic check of ports before routing
         await asyncio.to_thread(self.refresh_endpoints)
@@ -2386,14 +2144,20 @@ class MultiGpuHybridSession:
                 say.step(f"Google Cloud (Gemini: {self.cloud_model}) thinking and responding")
             t_cloud_start = time.perf_counter()
             try:
-                response_text = await self.chat_cloud_oauth(prompt)
+                response_text = await self.chat_cloud_oauth(cloud_prompt)
                 dur = time.perf_counter() - t_cloud_start
                 total_dur = dur
                 if self.show_metrics and not self.json_output:
                     approx_words = len(response_text.split())
                     ctx_badge = self.format_context_badge(target, reset_col=UI.GRAY)
                     say.dim(f"  cloud · {dur:.2f}s · ~{approx_words} words · {ctx_badge}")
+            except asyncio.CancelledError:
+                self._record_interrupted_turn(prompt, target)
+                raise
             except Exception as cloud_err:
+                if self._is_cancelled_error(cloud_err):
+                    self._record_interrupted_turn(prompt, target)
+                    raise asyncio.CancelledError("Turn interrupted by user") from cloud_err
                 say.warn(f"Cloud model unreachable: {cloud_err}")
                 candidates = []
                 if self.endpoints["9000"]["status"] == "online":
@@ -2405,7 +2169,9 @@ class MultiGpuHybridSession:
                 winner, conf = self.laya.choose_escalation_target("cloud", prompt, candidates)
                 escalate_to = self._validate_target(self.resolve_target_alias(winner))
                 say.step(f"escalating to {self._escalation_label(escalate_to)} (laya {conf*100:.0f}%)")
-                response_text, token_count, tps, ttft_ms, total_dur, target = await self._run_escalation(escalate_to, prompt)
+                response_text, token_count, tps, ttft_ms, total_dur, target = await self._run_escalation(
+                    escalate_to, prompt, agent_payload=agent_payload, cloud_prompt=cloud_prompt
+                )
                 self._turn_target = target
         else:
             agent = await self.get_or_switch_local_agent(target)
@@ -2450,6 +2216,9 @@ class MultiGpuHybridSession:
                 return any(t in s for t in triggers)
 
             def _is_unreachable_error(e: Exception) -> bool:
+                conn_err_cls = getattr(types, "AntigravityConnectionError", None)
+                if conn_err_cls is not None and isinstance(e, conn_err_cls):
+                    return True
                 if isinstance(e, (ConnectionError, TimeoutError)):
                     return True
                 s = str(e).lower()
@@ -2478,7 +2247,7 @@ class MultiGpuHybridSession:
                     t_start = time.perf_counter()
                     t_first = None
                     token_count = 0
-                    current_response = await agent.chat(prompt)
+                    current_response = await agent.chat(agent_payload)
 
                     response_text, token_count, t_first = await self._consume_token_stream(current_response)
                     t_end = time.perf_counter()
@@ -2491,7 +2260,13 @@ class MultiGpuHybridSession:
                     self._print_local_metrics(target, token_count, tps, ttft_ms, total_dur)
                     break
 
+                except asyncio.CancelledError:
+                    self._record_interrupted_turn(prompt, target)
+                    raise
                 except Exception as turn_err:
+                    if self._is_cancelled_error(turn_err):
+                        self._record_interrupted_turn(prompt, target)
+                        raise asyncio.CancelledError("Turn interrupted by user") from turn_err
                     last_turn_err = turn_err
                     can_retry = attempt < MAX_ATTEMPTS
                     if _is_exceed_context_error(turn_err) and can_retry:
@@ -2536,7 +2311,9 @@ class MultiGpuHybridSession:
                             cause = f"Failed after {MAX_ATTEMPTS} attempts"
                         say.warn(f"{target.upper()}: {cause}")
                         say.step(f"escalating to {self._escalation_label(escalate_to)} (laya {conf*100:.0f}%)")
-                        response_text, token_count, tps, ttft_ms, total_dur, target = await self._run_escalation(escalate_to, prompt)
+                        response_text, token_count, tps, ttft_ms, total_dur, target = await self._run_escalation(
+                    escalate_to, prompt, agent_payload=agent_payload, cloud_prompt=cloud_prompt
+                )
                         self._turn_target = target
                         break
                     elif _is_exceed_context_error(turn_err):
@@ -2552,14 +2329,17 @@ class MultiGpuHybridSession:
                 await self.reset_local_agent()
 
                 total_distill_succeeded = False
-                if distilled > 0:
-                    say.step(f"totally distilled {max(1, distilled // 2)} prior turn(s) ({distilled} entries) into working memory; retrying on {target.upper()}")
+                if distilled > 0 or len(self._turn_executed_tools) > 0:
+                    if distilled > 0:
+                        say.step(f"totally distilled {max(1, distilled // 2)} prior turn(s) ({distilled} entries) into working memory; retrying on {target.upper()}")
+                    else:
+                        say.step(f"cleared intra-turn tool outputs; retrying on {target.upper()} with fresh context window")
                     try:
                         agent = await self.get_or_switch_local_agent(target)
                         t_start = time.perf_counter()
                         t_first = None
                         token_count = 0
-                        current_response = await agent.chat(prompt)
+                        current_response = await agent.chat(agent_payload)
                         response_text, token_count, t_first = await self._consume_token_stream(current_response)
                         t_end = time.perf_counter()
                         ttft_ms = ((t_first - t_start) * 1000) if t_first else 0
@@ -2568,19 +2348,31 @@ class MultiGpuHybridSession:
                         total_dur = t_end - t_start
                         self._print_local_metrics(target, token_count, tps, ttft_ms, total_dur)
                         total_distill_succeeded = True
+                    except asyncio.CancelledError:
+                        self._record_interrupted_turn(prompt, target)
+                        raise
                     except Exception as distill_err:
+                        if self._is_cancelled_error(distill_err):
+                            self._record_interrupted_turn(prompt, target)
+                            raise asyncio.CancelledError("Turn interrupted by user") from distill_err
                         say.warn(f"{target.upper()}: Context window still exceeded after total distillation")
                         await self.reset_local_agent()
 
                 if not total_distill_succeeded:
                     say.step(f"falling back to Cloud ({self._escalation_label('cloud')})")
-                    response_text, token_count, tps, ttft_ms, total_dur, target = await self._run_escalation("cloud", prompt)
+                    response_text, token_count, tps, ttft_ms, total_dur, target = await self._run_escalation(
+                        "cloud", prompt, agent_payload=agent_payload, cloud_prompt=cloud_prompt
+                    )
                     self._turn_target = target
 
+        self.last_interrupted_prompt = None
+        self.last_interrupted_target = None
         self.history.append({"role": "user", "target": target, "content": prompt})
         if response_text:
             self.history.append({"role": "assistant", "target": target, "content": response_text})
             self.last_answer = response_text
+            self.last_interrupted_prompt = None
+            self.last_interrupted_target = None
         else:
             if not self.json_output:
                 say.warn("Model returned an empty response, skipping history entry to prevent API errors")
@@ -2638,6 +2430,38 @@ class MultiGpuHybridSession:
             print(json.dumps(json_payload, indent=2, ensure_ascii=False))
         return response_text
 
+    def _record_interrupted_turn(self, prompt: str, target: str) -> None:
+        """Preserves an interrupted turn's prompt, target, and any partial response."""
+        self.last_interrupted_prompt = prompt
+        self.last_interrupted_target = target
+        partial = (self._partial_turn_response or "").strip()
+        if partial:
+            self.history.append({"role": "user", "target": target, "content": prompt})
+            self.history.append({
+                "role": "assistant",
+                "target": target,
+                "content": f"{partial}\n\n[Turn interrupted by user]",
+            })
+            self.last_answer = partial
+
+    async def resume_interrupted_turn(self) -> Optional[str]:
+        """Resumes the most recently interrupted turn, if any."""
+        prompt = self.last_interrupted_prompt
+        target = self.last_interrupted_target
+        if not prompt:
+            return None
+        self.last_interrupted_prompt = None
+        self.last_interrupted_target = None
+        if (
+            len(self.history) >= 2
+            and self.history[-1].get("role") == "assistant"
+            and str(self.history[-1].get("content", "")).endswith("[Turn interrupted by user]")
+        ):
+            resume_prompt = f"Continue and complete the previous interrupted response for: {prompt}"
+        else:
+            resume_prompt = prompt
+        return await self.chat(resume_prompt, force_target=target)
+
     MAX_STOP_RETRIES = 2
 
     async def chat(self, prompt: str, force_target: Optional[str] = None) -> str:
@@ -2668,7 +2492,13 @@ class MultiGpuHybridSession:
                     note = f"Stop hook requires more work: {stop['reason']}"
                     self._notice(UI.warn(note) if not self.json_output else note)
                     response = await self._chat_impl(stop["reason"], force_target) or response
-        except Exception:
+        except asyncio.CancelledError:
+            await self.reset_local_agent()
+            raise
+        except Exception as e:
+            if self._is_cancelled_error(e):
+                await self.reset_local_agent()
+                raise asyncio.CancelledError("Turn interrupted by user") from e
             self._record_error(self._error_target(force_target))
             await self.reset_local_agent()
             raise
@@ -2786,58 +2616,10 @@ class MultiGpuHybridSession:
         dur: Optional[float],
         usage_metadata: Optional[Any] = None,
     ):
-        self._last_tps = tps
-        st = self.stats.setdefault(final, {})
-        st["turns"] = st.get("turns", 0) + 1
-        st["tokens"] = st.get("tokens", 0) + tokens
-        st["seconds"] = st.get("seconds", 0.0) + (dur or 0.0)
-        if usage_metadata:
-            st["prompt_tokens"] = st.get("prompt_tokens", 0) + (getattr(usage_metadata, "prompt_token_count", 0) or 0)
-            st["candidates_tokens"] = st.get("candidates_tokens", 0) + (getattr(usage_metadata, "candidates_token_count", 0) or 0)
-            st["cached_tokens"] = st.get("cached_tokens", 0) + (getattr(usage_metadata, "cached_content_token_count", 0) or 0)
-            st["thoughts_tokens"] = st.get("thoughts_tokens", 0) + (getattr(usage_metadata, "thoughts_token_count", 0) or 0)
-            st["total_tokens"] = st.get("total_tokens", 0) + (getattr(usage_metadata, "total_token_count", 0) or 0)
-        if tps:
-            st["tps_sum"] = st.get("tps_sum", 0.0) + tps
-            st["tps_n"] = st.get("tps_n", 0) + 1
-        if ttft_ms:
-            st["ttft_sum"] = st.get("ttft_sum", 0.0) + ttft_ms
-            st["ttft_n"] = st.get("ttft_n", 0) + 1
-        if routed != final:
-            origin = self.stats.setdefault(routed, {})
-            origin["escalations"] = origin.get("escalations", 0) + 1
+        _record_stats_impl(self, routed, final, tokens, tps, ttft_ms, dur, usage_metadata=usage_metadata)
 
     def print_stats(self):
-        if not self.stats:
-            say.dim("(no turns recorded yet this session)")
-            return
-        rows = []
-        for tgt, st in sorted(self.stats.items()):
-            tps = f"{st['tps_sum'] / st['tps_n']:.1f}" if st.get("tps_n") else "-"
-            ttft = f"{st['ttft_sum'] / st['ttft_n']:.0f}ms" if st.get("ttft_n") else "-"
-            label = self.endpoints[tgt]["name"] if tgt in self.endpoints else ("Cloud" if tgt == "cloud" else tgt)
-            rows.append([label, str(int(st.get("turns", 0))), str(int(st.get("tokens", 0))), tps, ttft, f"{st.get('seconds', 0.0):.1f}s", str(int(st.get("escalations", 0))), str(int(st.get("errors", 0)))])
-        say.group("Session usage")
-        say.table("", ["Target", "Turns", "Tokens", "Avg tok/s", "Avg TTFT", "Time", "Escalated away", "Errors"], rows)
-
-        has_telemetry = any(st.get("prompt_tokens") or st.get("thoughts_tokens") for st in self.stats.values())
-        if has_telemetry:
-            meta_rows = []
-            for tgt, st in sorted(self.stats.items()):
-                if st.get("prompt_tokens") or st.get("thoughts_tokens") or st.get("candidates_tokens"):
-                    label = self.endpoints[tgt]["name"] if tgt in self.endpoints else ("Cloud" if tgt == "cloud" else tgt)
-                    meta_rows.append([
-                        label,
-                        str(int(st.get("prompt_tokens", 0))),
-                        str(int(st.get("cached_tokens", 0))),
-                        str(int(st.get("thoughts_tokens", 0))),
-                        str(int(st.get("candidates_tokens", 0))),
-                        str(int(st.get("total_tokens", 0))),
-                    ])
-            if meta_rows:
-                say.table("SDK Usage Metadata Telemetry", ["Target", "Prompt Tok", "Cached Tok", "Thinking Tok", "Candidate Tok", "Total Tok"], meta_rows)
-        else:
-            say.dim("Cloud token counts are word-count estimates.")
+        _print_stats_impl(self)
 
     # ── Preferences ───────────────────────────────────────────────────
 
@@ -2860,6 +2642,9 @@ class MultiGpuHybridSession:
                 self.cloud_model = DEFAULT_CLOUD_MODEL if clean_cm.lower() in ("", "id", "model", "model-id", "model_id") else val.strip()
             elif key == "theme":
                 UI.set_theme(str(val).strip().lower())
+            elif key == "thinking_level":
+                v = str(val or "").strip().lower()
+                self.thinking_level = v if v in ("", "low", "medium", "high", "xhigh") else ""
             else:
                 setattr(self, key, val)
 
@@ -2978,99 +2763,10 @@ class MultiGpuHybridSession:
         say.table("", ["Setting", "Value"], [[label, value] for label, value in rows])
 
     def get_catalog(self) -> List[Dict[str, Any]]:
-        self.refresh_endpoints()
-        ls_models = get_llamashift_models()
-        catalog: List[Dict[str, Any]] = []
-
-        for m in ls_models:
-            port = str(m.get("port", "9000"))
-            ep = self.endpoints.get(port)
-            is_running = (m.get("status") == "running") or (
-                ep is not None and ep.get("status") == "online" and ep.get("filename") == m.get("filename")
-            )
-            is_active = (self.active_target == port and is_running)
-
-            devs = m.get("devices", [])
-            dev_str = ", ".join(devs) if devs else ("ROCm0" if port == "9000" or "AMD" in m.get("gpu", "") else "CUDA0")
-            gpu_desc = f"{m.get('gpu', 'Local GPU')} [{dev_str}] :{port}"
-
-            catalog.append({
-                "id": m.get("id", ""),
-                "name": m.get("name", m.get("id", "")),
-                "filename": m.get("filename", ""),
-                "port": port,
-                "status": "running" if is_running else "stopped",
-                "gpu": m.get("gpu", "Local GPU"),
-                "gpu_desc": gpu_desc,
-                "devices": devs,
-                "size": m.get("size", ""),
-                "desc": m.get("desc", ""),
-                "ctxSize": m.get("ctxSize", 0),
-                "type": "local",
-                "is_active": is_active,
-                "dedicated": m.get("dedicated", False),
-            })
-
-        # Cloud Gemini entry
-        is_cloud_active = (self.active_target == "cloud")
-        catalog.append({
-            "id": "cloud",
-            "name": f"Gemini ({self.cloud_model})",
-            "filename": self.cloud_model,
-            "port": "cloud",
-            "status": "online",
-            "gpu": "Google Cloud",
-            "gpu_desc": "Google Cloud [OAuth Session]",
-            "devices": ["OAuth"],
-            "size": "Cloud scale",
-            "desc": "Gemini Multimodal Reasoning via Google Cloud OAuth",
-            "type": "cloud",
-            "is_active": is_cloud_active,
-            "dedicated": False,
-        })
-
-        # Laya System 1 Auto-Routing entry
-        is_auto_active = (self.active_target == "auto")
-        catalog.append({
-            "id": "auto",
-            "name": "Laya System 1 Decision Engine",
-            "filename": "ModernBERT-large (~421M)",
-            "port": "auto",
-            "status": "online",
-            "gpu": "Dual-GPU Meta-Router",
-            "gpu_desc": "Laya System 1 [/v1/systemone]",
-            "devices": ["HTTP:8003"],
-            "size": "~421M",
-            "desc": "Dynamic Bayesian choice auto-routing in ~33ms",
-            "type": "system",
-            "is_active": is_auto_active,
-            "dedicated": False,
-        })
-
-        return catalog
+        return _routing_mod.get_catalog(self)
 
     def print_models(self):
-        catalog = self.get_catalog()
-        rows = []
-        for idx, item in enumerate(catalog, 1):
-            st = item["status"].upper()
-            st_str = f"{UI.GREEN}● {st}{UI.RST}" if st in ("RUNNING", "ONLINE") else f"{UI.GRAY}○ {st}{UI.RST}"
-            if item["is_active"]:
-                st_str += f" {UI.AMBER_BOLD}★ ACTIVE{UI.RST}"
-            gpu_text = item["gpu_desc"]
-            if "9000" in gpu_text or "ROCm" in gpu_text:
-                dev_styled = f"{UI.ROCM}{gpu_text}{UI.RST}"
-            elif "9002" in gpu_text or "CUDA" in gpu_text:
-                dev_styled = f"{UI.CUDA}{gpu_text}{UI.RST}"
-            elif "Cloud" in gpu_text:
-                dev_styled = f"{UI.CLOUD}{gpu_text}{UI.RST}"
-            else:
-                dev_styled = f"{UI.LAYA}{gpu_text}{UI.RST}"
-            size_tag = f" ({item['size']})" if item.get("size") else ""
-            rows.append([str(idx), item["id"], st_str, dev_styled, f"{UI.WHITE}{item['name']}{UI.RST}{UI.GRAY}{size_tag}{UI.RST}", item.get("desc") or ""])
-        say.group("Models and endpoints")
-        say.table("", ["#", "ID", "Status", "Device and port", "Model", "Specialty"], rows)
-        say.dim("Select with /model <# or id>, or send a one-shot with @<id> <prompt>. Inactive models hot-swap automatically.")
+        return _routing_mod.print_models(self)
 
     async def _swap_ready(self, port: int, model_id: str) -> bool:
         """Port answers /health and LlamaShift agrees the new model is the one running (the old one may still answer)."""

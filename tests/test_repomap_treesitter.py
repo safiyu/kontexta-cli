@@ -1,8 +1,10 @@
 import os
 import pytest
-from kontexta_cli.context.repomap import RepoMap
+from kontexta_cli.context.repomap import RepoMap, _TREE_SITTER_AVAILABLE
 
 def test_repomap_treesitter_and_diskcache(tmp_path):
+    if not _TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter or tree-sitter-language-pack not available")
     RepoMap.invalidate_cache()
     # TypeScript file
     (tmp_path / "service.ts").write_text("""

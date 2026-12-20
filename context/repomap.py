@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import sqlite3
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -114,6 +116,7 @@ class RepoMap:
         self._last_state_digest: int = 0
         self._cached_outline: str = ""
         self._last_scan_ms: float = 0.0
+        self._git_dirty_cache: tuple[float, set[str]] = (0.0, set())
 
         # Tier 2: Persistent SQLite WAL cache (<state dir>/cache/repomap.db)
         default_db = Path(STATE_DIR) / "cache" / "repomap.db"
@@ -334,10 +337,86 @@ class RepoMap:
         current_digest = hash(tuple(self._iter_source_files(self.repo_root)))
         return current_digest != self._last_state_digest
 
-    def get_cached_outline(self, subpath: str | None = None, force: bool = False) -> str:
+    def _get_git_dirty_paths(self) -> set[str]:
+        """Returns git-modified/untracked repo-relative paths (2s TTL cache)."""
+        now = time.monotonic()
+        ts, cached = self._git_dirty_cache
+        if now - ts < 2.0:
+            return cached
+        dirty: set[str] = set()
+        try:
+            proc = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=self.repo_root,
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    if len(line) > 3:
+                        raw = line[3:].strip()
+                        if " -> " in raw:
+                            raw = raw.split(" -> ", 1)[1].strip()
+                        if raw:
+                            dirty.add(raw.replace("\\", "/"))
+        except Exception:
+            dirty = set()
+        self._git_dirty_cache = (now, dirty)
+        return dirty
+
+    def _rank_files(
+        self,
+        files: list[tuple[str, list[SymbolEntry]]],
+        query: str | None = None,
+        focus_paths: set[str] | None = None,
+        git_boost: bool = False,
+    ) -> list[tuple[str, list[SymbolEntry]]]:
+        """Scores files by focus paths, git dirty state, and query tokens (preserving alphabetical tie-break)."""
+        dirty = self._get_git_dirty_paths() if git_boost else set()
+        focus = {p.replace("\\", "/") for p in (focus_paths or set())}
+        tokens = [t for t in re.findall(r"[a-z0-9_]{3,}", (query or "").lower())]
+
+        def _score(idx_item: tuple[int, tuple[str, list[SymbolEntry]]]) -> tuple[int, int]:
+            idx, (rel_path, syms) = idx_item
+            score = 0
+            rel_norm = rel_path.replace("\\", "/")
+            if rel_norm in focus:
+                score += 100
+            if rel_norm in dirty:
+                score += 50
+            if tokens:
+                path_low = rel_norm.lower()
+                sig_hits = 0
+                for tok in tokens:
+                    if tok in path_low:
+                        score += 15
+                sig_blob = " ".join(s.signature.lower() for s in syms)
+                for tok in tokens:
+                    if tok in sig_blob:
+                        sig_hits += 5
+                        if sig_hits >= 30:
+                            break
+                score += sig_hits
+            return (-score, idx)
+
+        ranked = sorted(enumerate(files), key=_score)
+        return [item for _, item in ranked]
+
+    def get_cached_outline(
+        self,
+        subpath: str | None = None,
+        force: bool = False,
+        query: str | None = None,
+        focus_paths: set[str] | None = None,
+        git_boost: bool = False,
+    ) -> str:
         """
         Returns the compact Markdown AST outline for injection into the system prompt.
         Warm cache: ~0.2ms. Cold/incremental: updates only changed files.
+        When ranking parameters (query, focus_paths, git_boost) are passed, files are
+        scored so truncated outlines keep modified and query-relevant files first.
         """
         if not self.enabled:
             return ""
@@ -346,8 +425,9 @@ class RepoMap:
         target_dir = (self.repo_root / subpath).resolve() if subpath else self.repo_root
         scanned = list(self._iter_source_files(target_dir))
         digest = hash(tuple(scanned))
+        use_ranking = bool(query or focus_paths or git_boost)
 
-        if not force and subpath is None and digest == self._last_state_digest and self._cached_outline:
+        if not force and not use_ranking and subpath is None and digest == self._last_state_digest and self._cached_outline:
             self._last_scan_ms = (time.perf_counter() - t0) * 1000.0
             return self._cached_outline
 
@@ -395,8 +475,13 @@ class RepoMap:
             except Exception:
                 pass
 
-        outline = self._format_prompt_outline(active_files)
-        if subpath is None:
+        ordered_files = (
+            self._rank_files(active_files, query=query, focus_paths=focus_paths, git_boost=git_boost)
+            if use_ranking
+            else active_files
+        )
+        outline = self._format_prompt_outline(ordered_files)
+        if subpath is None and not use_ranking:
             self._last_state_digest = digest
             self._cached_outline = outline
 

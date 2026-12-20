@@ -14,9 +14,19 @@ main() {
 
   local repo="${KXTC_REPO:-https://github.com/safiyu/kontexta-cli.git}"
   local branch="${KXTC_BRANCH:-main}"
-  local python="${PYTHON:-python3}"
+  local python="${PYTHON:-}"
   local bin_dir="${BIN_DIR:-$HOME/.local/bin}"
   local src_dir script_dir=""
+
+  if [ -z "$python" ]; then
+    for cand in python3.12 python3.11 python3.13 python3.10 python3; do
+      if command -v "$cand" >/dev/null && "$cand" -c 'import sys, ensurepip; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+        python="$cand"
+        break
+      fi
+    done
+    python="${python:-python3}"
+  fi
 
   if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
     script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -43,7 +53,15 @@ main() {
   fi
   cd "$src_dir"
 
-  [ -d .venv ] || "$python" -m venv .venv
+  if [ -d .venv ]; then
+    if ! .venv/bin/python -c 'import sys' 2>/dev/null; then
+      echo "Existing .venv is broken (base Python may have changed). Recreating..."
+      rm -rf .venv
+      "$python" -m venv .venv
+    fi
+  else
+    "$python" -m venv .venv
+  fi
   .venv/bin/python -m pip install --quiet --upgrade pip
   .venv/bin/python -m pip install --quiet -e .
 

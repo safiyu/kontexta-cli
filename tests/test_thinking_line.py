@@ -167,3 +167,36 @@ def test_consume_token_stream_intercepts_raw_inline_think(session, monkeypatch):
     _, (text, count, _) = _consume(session, raw_stream(), monkeypatch)
     assert text == "Hello world!"
 
+
+def test_single_line_thought_ticker_stops_active_status_and_fits_terminal_width(monkeypatch):
+    import io
+    import sys
+    from kontexta_cli.terminal import ui
+    from kontexta_cli.terminal.ui import SingleLineThoughtTicker
+
+    out = io.StringIO()
+    monkeypatch.setattr(sys.stdout, "write", out.write)
+    monkeypatch.setattr(sys.stdout, "flush", lambda: None)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+
+    class DummyStatus:
+        stopped = False
+        def stop(self):
+            self.stopped = True
+
+    dummy = DummyStatus()
+    ui._active_status = dummy
+
+    ticker = SingleLineThoughtTicker(enabled=True)
+    ticker.feed_thought("I should use the file view function to read the implementation in detail")
+
+    assert dummy.stopped is True
+    assert ui._active_status is None
+
+    # Verify output does not produce raw newlines and truncates safely
+    val = out.getvalue()
+    assert "\r\033[2K" in val
+    assert "\n" not in val
+    assert "thinking: " in val
+
+

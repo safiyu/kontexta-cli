@@ -525,6 +525,106 @@ def test_run_turn_retries_and_compacts_on_exceed_context(session, monkeypatch):
     assert receipt.target == "9000"
 
 
+def test_harness_noise_filter_suppresses_1006_and_glog():
+    filter_ = session_mod._HarnessNoiseFilter()
+    import logging
+
+    rec_1006 = logging.LogRecord(
+        name="root", level=logging.ERROR, pathname="", lineno=0,
+        msg="Harness process exited unexpectedly (WS close code 1006).\nHarness stderr: ...",
+        args=(), exc_info=None,
+    )
+    assert filter_.filter(rec_1006) is False
+
+    rec_glog = logging.LogRecord(
+        name="root", level=logging.ERROR, pathname="", lineno=0,
+        msg="ERROR: logging before google.Init: I1101 11:49:45.289982 ... auth_store.go:199",
+        args=(), exc_info=None,
+    )
+    assert filter_.filter(rec_glog) is False
+
+    rec_other = logging.LogRecord(
+        name="root", level=logging.ERROR, pathname="", lineno=0,
+        msg="Other critical error",
+        args=(), exc_info=None,
+    )
+    assert filter_.filter(rec_other) is True
+
+
+def test_record_interrupted_turn_and_resume(session, monkeypatch):
+    session.history = []
+    session._partial_turn_response = "Partial code before Ctrl+C"
+
+    session._record_interrupted_turn("Write a fibonacci function", "9000")
+    assert session.last_interrupted_prompt == "Write a fibonacci function"
+    assert session.last_interrupted_target == "9000"
+    assert len(session.history) == 2
+    assert session.history[0]["content"] == "Write a fibonacci function"
+    assert "[Turn interrupted by user]" in session.history[1]["content"]
+
+    resumed_prompts = []
+    async def fake_chat(prompt, force_target=None):
+        resumed_prompts.append((prompt, force_target))
+        return "Complete fibonacci function"
+
+    monkeypatch.setattr(session, "chat", fake_chat)
+    result = asyncio.run(session.resume_interrupted_turn())
+    assert result == "Complete fibonacci function"
+    assert len(resumed_prompts) == 1
+    p, t = resumed_prompts[0]
+    assert "Continue and complete the previous interrupted response" in p
+    assert t == "9000"
+    assert session.last_interrupted_prompt is None
+
+
+def test_is_cancelled_error_patterns(session):
+    assert session._is_cancelled_error(asyncio.CancelledError("cancelled")) is True
+    assert session._is_cancelled_error(RuntimeError("Harness process exited unexpectedly (WS close code 1006)")) is True
+    assert session._is_cancelled_error(Exception("WebSocket closed 1006")) is True
+    assert session._is_cancelled_error(Exception("Turn was cancelled by user")) is True
+    assert session._is_cancelled_error(ValueError("Invalid syntax")) is False
+
+
+def test_sigint_isolation_supports_no_kwarg_spawn(monkeypatch):
+    import os
+    import sys
+    import types
+
+    popen_calls = []
+
+    def fake_popen(*args, **kwargs):
+        popen_calls.append((args, kwargs))
+        return "proc"
+
+    fake_subprocess = types.SimpleNamespace(Popen=fake_popen)
+
+    class FakeLocalConnectionStrategy:
+        async def _spawn_harness_and_connect_ws(self):
+            return fake_lc.subprocess.Popen(["localharness"])
+
+    fake_lc = types.SimpleNamespace(
+        subprocess=fake_subprocess,
+        LocalConnectionStrategy=FakeLocalConnectionStrategy,
+    )
+    fake_local_pkg = types.ModuleType("google.antigravity.connections.local")
+    fake_local_pkg.local_connection = fake_lc
+    monkeypatch.setitem(sys.modules, "google.antigravity.connections.local", fake_local_pkg)
+    monkeypatch.setitem(sys.modules, "google.antigravity.connections.local.local_connection", fake_lc)
+
+    session_mod._install_harness_sigint_isolation()
+    patched = FakeLocalConnectionStrategy._spawn_harness_and_connect_ws
+    assert getattr(patched, "_kxtc_isolated", False) is True
+
+    result = asyncio.run(patched(FakeLocalConnectionStrategy()))
+    assert result == "proc"
+    assert len(popen_calls) == 1
+    if os.name == "posix":
+        assert popen_calls[0][1].get("start_new_session") is True
+    # Ensure subprocess.Popen was restored afterward
+    assert fake_lc.subprocess.Popen is fake_popen
+
+
+
 
 
 
